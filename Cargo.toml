@@ -19,6 +19,7 @@ symbios-genetics = "0.2"
 
 [dev-dependencies]
 serde_json = "1.0"
+png = "0.17"
 
 # One place for crate-wide policy, applied to tests and benches too.
 [lints.rust]
