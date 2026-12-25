@@ -42,7 +42,7 @@
 //! straight bands into flowing grain.
 
 use crate::math::smoothstep;
-use noise::NoiseFn;
+use noise::{Fbm, MultiFractal, NoiseFn, Perlin};
 use rayon::prelude::*;
 use std::f64::consts::TAU;
 
@@ -89,6 +89,65 @@ impl<N: NoiseFn<f64, 4>> ToroidalNoise<N> {
     #[inline]
     pub fn get_precomputed(&self, nx: f64, ny: f64, nz: f64, nw: f64) -> f64 {
         self.noise.get([nx, ny, nz, nw])
+    }
+}
+
+/// The least texels an octave's lattice cell may be wide.  Under two, the
+/// octave is no longer drawn but only flickers, and costs as much as one that
+/// is seen.
+const TEXELS_PER_CELL: f64 = 2.0;
+
+/// The octaves of a fractal sum that a picture can hold.
+///
+/// Made by [`ToroidalNoise::held_by`].  The octaves left out are taken off
+/// the sum and not made up for, so a small picture shows what a large one
+/// would show from further away.
+pub(crate) struct Held {
+    fbm: Fbm<Perlin>,
+    gain: f64,
+}
+
+impl NoiseFn<f64, 4> for Held {
+    #[inline]
+    fn get(&self, point: [f64; 4]) -> f64 {
+        self.fbm.get(point) * self.gain
+    }
+}
+
+impl ToroidalNoise<Fbm<Perlin>> {
+    /// This noise with its octaves ended where a `width` by `height` picture
+    /// can no longer hold them.
+    ///
+    /// A torus of radius `frequency` runs through `2 pi frequency` cells, and
+    /// each octave through twice as many: at a radius of 8 the third octave
+    /// already has more cells than a 256 texel picture has pairs of texels.
+    pub(crate) fn held_by(&self, width: u32, height: u32) -> ToroidalNoise<Held> {
+        let cells = TAU * self.frequency.abs() * self.noise.frequency;
+        self.held_at(cells / f64::from(width.min(height).max(1)))
+    }
+
+    /// The same for a noise that is not laid once round the tile: `cells` is
+    /// how many cells of the first octave one texel crosses, at the most.
+    pub(crate) fn held_at(&self, cells: f64) -> ToroidalNoise<Held> {
+        let whole = self.noise.octaves.max(1);
+        let held = (1..whole)
+            .take_while(|o| cells * self.noise.lacunarity.powi(*o as i32) * TEXELS_PER_CELL <= 1.0)
+            .count()
+            + 1;
+        // `Fbm` divides by the sum of its octaves' strengths; the ones that
+        // stay keep the share they had.
+        let share = |octaves: usize| -> f64 {
+            (0..octaves)
+                .map(|o| self.noise.persistence.powi(o as i32))
+                .sum()
+        };
+        ToroidalNoise {
+            noise: Held {
+                fbm: self.noise.clone().set_octaves(held),
+                gain: share(held) / share(whole),
+            },
+            frequency: self.frequency,
+        }
     }
 }
 
@@ -418,14 +477,30 @@ impl Lattice {
     }
 }
 
+/// The cells to look at to each side of one's own on a ring of `cells`: two,
+/// or on a ring shorter than five every cell once.
+///
+/// Five steps on a ring of four come upon one cell twice, and the nearest
+/// site then is its own second nearest: `F2 - F1` is zero there, which draws
+/// a crack or a lead line over the whole of it.  A ring of one has only that
+/// one site, and keeps meeting it.
+pub(crate) fn sites_around(cells: i64) -> std::ops::RangeInclusive<i64> {
+    if (2..5).contains(&cells) {
+        -((cells - 1) / 2)..=cells / 2
+    } else {
+        -2..=2
+    }
+}
+
 /// Visit every candidate site in the 5×5 neighbourhood around `(u, v)`.
 #[inline]
 fn visit_sites(u: f64, v: f64, lat: &Lattice, mut visit: impl FnMut(Site)) {
     let gi = (u * lat.pos_scale).floor() as i64;
     let gj = (v * lat.pos_scale).floor() as i64;
 
-    for di in -2i64..=2 {
-        for dj in -2i64..=2 {
+    let reach = sites_around(lat.cells);
+    for di in reach.clone() {
+        for dj in reach.clone() {
             let ni = (gi + di).rem_euclid(lat.cells);
             let nj = (gj + dj).rem_euclid(lat.cells);
 
@@ -869,11 +944,29 @@ mod tests {
         (f1, f2, best_i, best_j)
     }
 
+    /// On a ring of two to four cells the second nearest site is another one
+    /// than the nearest, so that only a thin strip between two cells counts
+    /// as their border, as on any longer ring.
+    #[test]
+    fn small_rings_have_two_sites() {
+        for scale in [2.0, 3.0, 4.0] {
+            let mut border = 0;
+            for i in 0..1024 {
+                let (u, v) = ((i % 32) as f64 / 32.0, (i / 32) as f64 / 32.0);
+                let (f1, f2, _, _) = toroidal_voronoi(u, v, scale, 3);
+                border += usize::from((f2 - f1) * scale < 0.02);
+            }
+            assert!(border < 100, "{border} of 1024 points lie on a border");
+        }
+    }
+
     #[test]
     fn toroidal_voronoi_matches_legacy_bit_for_bit() {
         // Integer scales only: every caller pre-rounds, which is what lets the
         // shared walker divide by the integer cell count.
-        for scale in [1.0, 2.0, 6.0, 7.0, 16.0] {
+        // Not two, three and four: there the old loop met one site twice, see
+        // `sites_around`, and `small_rings_have_two_sites` holds them.
+        for scale in [1.0, 5.0, 6.0, 7.0, 16.0] {
             for seed in [0u32, 7, 1234, u32::MAX] {
                 for yi in 0..29 {
                     for xi in 0..29 {

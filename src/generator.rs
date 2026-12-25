@@ -99,6 +99,8 @@ impl TextureMap {
         }
         let (albedo, count) =
             generate_mipmaps(self.albedo, self.width, self.height, MipmapMode::Srgb);
+        let mut albedo = albedo;
+        keep_coverage(&mut albedo, self.width as usize, self.height as usize);
         let (normal, _) =
             generate_mipmaps(self.normal, self.width, self.height, MipmapMode::Normal);
         let (roughness, _) =
@@ -256,7 +258,7 @@ pub(crate) enum MipmapMode {
 }
 
 /// Decode an sRGB u8 value to linear-light f32.
-fn srgb_to_linear(v: u8) -> f32 {
+pub(crate) fn srgb_to_linear(v: u8) -> f32 {
     static LUT: OnceLock<[f32; 256]> = OnceLock::new();
     LUT.get_or_init(|| {
         std::array::from_fn(|i| {
@@ -268,6 +270,69 @@ fn srgb_to_linear(v: u8) -> f32 {
             }
         })
     })[v as usize]
+}
+
+/// Alpha at and over which a masked texel is drawn: the cutoff of 0.5 every
+/// cut-out card is shown with.
+const CUTOFF: usize = 128;
+
+/// Whether `level` is a cut-out: some of it is not there, and nearly all of it
+/// is either there or not.  Glows, mist and glass have alphas between, which
+/// are blended, and mean what they say at every size.
+fn is_cut_out(level: &[u8]) -> bool {
+    let (mut gone, mut between) = (0usize, 0usize);
+    for texel in level.as_chunks::<4>().0 {
+        gone += usize::from(texel[3] < 16);
+        between += usize::from((16..240).contains(&texel[3]));
+    }
+    let texels = level.len() / 4;
+    gone * 50 > texels && between * 10 < texels
+}
+
+/// Keep a cut-out as dense in its small mip levels as it is in the full one:
+/// scale each level's alpha until as large a share of it passes the cutoff
+/// (Castano 2010).
+///
+/// Averaging alone takes a leaf's thin parts under the cutoff, level by level,
+/// so a bush or a tuft of grass got thinner with distance and then vanished.
+fn keep_coverage(chain: &mut [u8], width: usize, height: usize) {
+    let base = width * height * 4;
+    if base == 0 || !is_cut_out(&chain[..base]) {
+        return;
+    }
+    let drawn = |level: &[u8]| {
+        let hits = level
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|t| usize::from(t[3]) >= CUTOFF);
+        hits.count() as f64 / (level.len() / 4) as f64
+    };
+    let wanted = drawn(&chain[..base]);
+    let (mut at, mut w, mut h) = (base, width, height);
+    while w > 1 || h > 1 {
+        (w, h) = ((w / 2).max(1), (h / 2).max(1));
+        let level = &mut chain[at..at + w * h * 4];
+        let mut count = [0usize; 256];
+        for texel in level.as_chunks::<4>().0 {
+            count[usize::from(texel[3])] += 1;
+        }
+        // The alpha that has the wanted share of the level at or over it, or
+        // as near to it as the level's own steps come.
+        let (mut over, mut best, mut off) = (0usize, CUTOFF, f64::MAX);
+        for alpha in (1..256).rev() {
+            over += count[alpha];
+            let here = (over as f64 / (w * h) as f64 - wanted).abs();
+            if count[alpha] > 0 && here < off {
+                (best, off) = (alpha, here);
+            }
+        }
+        let gain = CUTOFF as f32 / best as f32;
+        for texel in level.as_chunks_mut::<4>().0 {
+            texel[3] = (f32::from(texel[3]) * gain).round().min(255.0) as u8;
+        }
+        at += w * h * 4;
+    }
 }
 
 /// Average a 2×2 block of RGBA8 pixels according to `mode`.
@@ -291,21 +356,28 @@ fn average_block(pixels: &[[u8; 4]], mode: MipmapMode) -> [u8; 4] {
         }
         MipmapMode::Srgb => {
             // Linearise, average in linear light, re-encode as sRGB.
-            // Alpha is always linear — average directly.
+            // Alpha is always linear - average directly.  A texel counts for
+            // as much as there is of it, so that what a card has written
+            // behind its transparent parts does not tint its edges; where
+            // nothing is there at all, all count the same.
+            let whole = pixels.iter().all(|p| p[3] == 0);
             let mut r = 0.0f32;
             let mut g = 0.0f32;
             let mut b = 0.0f32;
             let mut a = 0u32;
+            let mut weight = 0.0f32;
             for p in pixels {
-                r += srgb_to_linear(p[0]);
-                g += srgb_to_linear(p[1]);
-                b += srgb_to_linear(p[2]);
+                let k = if whole { 1.0 } else { f32::from(p[3]) };
+                r += srgb_to_linear(p[0]) * k;
+                g += srgb_to_linear(p[1]) * k;
+                b += srgb_to_linear(p[2]) * k;
+                weight += k;
                 a += p[3] as u32;
             }
             [
-                linear_to_srgb(r / n),
-                linear_to_srgb(g / n),
-                linear_to_srgb(b / n),
+                linear_to_srgb(r / weight),
+                linear_to_srgb(g / weight),
+                linear_to_srgb(b / weight),
                 (a / pixels.len() as u32) as u8,
             ]
         }
@@ -444,6 +516,84 @@ pub(crate) fn linear_to_srgb(linear: f32) -> u8 {
 mod tests {
     use super::*;
     use crate::rock::{RockConfig, RockGenerator};
+
+    /// Share of each mip level that passes the cutoff, the full size first.
+    fn drawn_by_level(map: &TextureMap) -> Vec<f64> {
+        let (mut at, mut w, mut h) = (0, map.width as usize, map.height as usize);
+        (0..map.mip_level_count)
+            .map(|_| {
+                let level = &map.albedo[at..at + w * h * 4];
+                at += level.len();
+                (w, h) = ((w / 2).max(1), (h / 2).max(1));
+                let hits = level
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|t| t[3] >= 128)
+                    .count();
+                hits as f64 / (level.len() / 4) as f64
+            })
+            .collect()
+    }
+
+    /// Cut-out cards stay as dense down to eight texels across as they are in
+    /// full.
+    #[test]
+    fn cut_outs_stay_dense_in_the_distance() {
+        use crate::grass::{GrassTuftConfig, GrassTuftGenerator};
+        use crate::needle::{NeedleConfig, NeedleGenerator};
+        let grass = GrassTuftGenerator::new(GrassTuftConfig::default()).generate(256, 256);
+        let needle = NeedleGenerator::new(NeedleConfig::default()).generate(256, 256);
+        for (name, map) in [("grass", grass), ("needle", needle)] {
+            let drawn = drawn_by_level(&map.expect("a bake").with_mips());
+            for (level, share) in drawn[..6].iter().enumerate() {
+                assert!(
+                    (share / drawn[0] - 1.0).abs() < 0.15,
+                    "{name}: level {level} draws {share:.3} of itself, the full size {:.3}",
+                    drawn[0]
+                );
+            }
+        }
+    }
+
+    /// Mist, glows and glass are blended: their alpha is an amount, and a
+    /// smaller picture has the same amount.
+    #[test]
+    fn soft_alpha_is_left_alone() {
+        use crate::puff::{PuffConfig, PuffGenerator};
+        use crate::stained_glass::{StainedGlassConfig, StainedGlassGenerator};
+        let puff = PuffGenerator::new(PuffConfig::default()).generate(64, 64);
+        let glass = StainedGlassGenerator::new(StainedGlassConfig::default()).generate(64, 64);
+        for map in [puff, glass] {
+            let map = map.expect("a bake").with_mips();
+            let mean = |level: &[u8]| {
+                level
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|t| f64::from(t[3]))
+                    .sum::<f64>()
+                    / (level.len() / 4) as f64
+            };
+            let base = map.base_len();
+            let (full, half) = (
+                mean(&map.albedo[..base]),
+                mean(&map.albedo[base..base + base / 4]),
+            );
+            assert!(
+                (full - half).abs() < 1.5,
+                "alpha {full:.1} became {half:.1}"
+            );
+        }
+    }
+
+    /// What lies behind the transparent part of a card does not tint its edge.
+    #[test]
+    fn edges_keep_their_own_colour() {
+        let green = [10, 200, 10, 255];
+        let block = [green, [255, 255, 255, 0], green, [255, 255, 255, 0]];
+        assert_eq!(average_block(&block, MipmapMode::Srgb), [10, 200, 10, 127]);
+    }
 
     #[test]
     fn with_mips_appends_full_chain_and_is_idempotent() {

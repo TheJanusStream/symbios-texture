@@ -319,7 +319,12 @@ impl FurGenerator {
         validate_dimensions(width, height)?;
         let c = &self.config;
         let mut patch_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.patch_noise, width, height, &mut patch_grid);
+        sample_grid_into(
+            &self.patch_noise.held_by(width, height),
+            width,
+            height,
+            &mut patch_grid,
+        );
         let lay = layout(c, &self.flow_noise);
         let hits = splat(&lay, width as usize, height as usize);
         let cell = FurCell {

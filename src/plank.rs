@@ -23,7 +23,8 @@ use rayon::prelude::*;
 use crate::math::cell_hash;
 use crate::{
     generator::{TextureError, TextureGenerator, TextureMap, Workspace, validate_dimensions},
-    noise::{ToroidalNoise, normalize},
+    noise::{Held, ToroidalNoise, normalize},
+    pieces::Pieces,
     surface::{SurfaceCell, SurfaceSample, generate_surface_weathered, lerp},
     weathering::WeatheringConfig,
 };
@@ -112,23 +113,25 @@ impl PlankGenerator {
     }
 }
 
-/// Everything in the plank sampler that depends only on the row.
-///
-/// The hand-rolled loop computed these once per `par_chunks_mut` row; the
-/// shared driver samples per texel, so they are precomputed into a table
-/// rather than recomputed for every pixel of the row.
-struct PlankRow {
+/// What a plank has of its own, drawn once for all its texels.
+struct Board {
     /// Per-plank de-correlation phase, so grain does not repeat board to board.
     phase: f64,
     /// Lateral shift of this plank's end-joints.
     stagger_phase: f64,
-    /// This row falls in the gap at the top or bottom of a plank.
-    in_joint: bool,
-    /// Where this row lies on the grain FBM's V circle, in turns: the
-    /// plank's own phase, then [`GRAIN_TURNS_PER_BOARD`] across its height,
-    /// before the warp.
-    v_grain: f64,
+    /// How light each length of it is, about one: no two boards of a floor
+    /// came out of the same trunk.
+    shade: [f64; LENGTHS],
 }
+
+/// Lengths of board laid end to end along one plank.
+const LENGTHS: usize = 3;
+
+/// How much lighter or darker one length of board is than the next.
+const BOARD_SHADES: f64 = 0.10;
+
+/// How far from machine-planed the boards are, for [`Pieces`].
+const SAWN: f64 = 0.4;
 
 /// How far across the grain FBM's V circle one board's height runs, in
 /// turns. With the circle's radius at the grain scale (12 by default) that
@@ -144,13 +147,15 @@ const GRAIN_ALONG_RATIO: f64 = 0.08;
 /// sampled on a circle so that it tiles in U.
 const WARP_RADIUS: f64 = 1.0 / std::f64::consts::PI;
 
-/// Per-generation sampler: the noise objects, the knot grid and the row table.
+/// Per-generation sampler: the noise objects, the knot grid and the boards.
 struct PlankCell<'a> {
     config: &'a PlankConfig,
     fbm_warp: &'a Fbm<Perlin>,
-    grain_noise: &'a ToroidalNoise<Fbm<Perlin>>,
+    grain_noise: &'a ToroidalNoise<Held>,
     knot_grid: &'a [f64],
-    rows: &'a [PlankRow],
+    boards: &'a [Board],
+    /// Sway of the joints and shades of the faces.
+    pieces: Pieces,
     /// Grain frequency along U, the board's length - low, so a grain line
     /// runs a long way along the board.
     g_freq_u: f64,
@@ -163,15 +168,26 @@ struct PlankCell<'a> {
 impl SurfaceCell for PlankCell<'_> {
     fn sample(&self, x: u32, y: u32, u: f64, v: f64) -> SurfaceSample {
         let c = self.config;
-        let row = &self.rows[y as usize];
+        let (lu, lv) = self.pieces.lay(u, v);
+        let across = lv * self.boards.len() as f64;
+        let number = (across as usize).min(self.boards.len() - 1);
+        let (board, v_frac) = (&self.boards[number], across.fract());
+        let joint_half = c.joint_width * 0.5;
+        // The gap at the top or bottom of a plank.
+        let in_joint = v_frac < joint_half || v_frac > 1.0 - joint_half;
 
         // Staggered end-joint.
-        let u_stagger = (u + row.stagger_phase).rem_euclid(1.0);
-        let stagger_frac = (u_stagger * 3.0).fract(); // ~3 short boards per plank
+        let u_stagger = (lu + board.stagger_phase).rem_euclid(1.0) * LENGTHS as f64;
+        let stagger_frac = u_stagger.fract();
+        let length = if c.stagger > 0.01 {
+            (u_stagger as usize).min(LENGTHS - 1)
+        } else {
+            0 // one board from end to end
+        };
         let in_end_joint = c.stagger > 0.01
             && (stagger_frac < c.joint_width * 0.5 || stagger_frac > 1.0 - c.joint_width * 0.5);
 
-        if row.in_joint || in_end_joint {
+        if in_joint || in_end_joint {
             // Joint / shadow line.
             let jc = lerp3(c.color_wood_dark, [0.05, 0.03, 0.01], 0.5);
             return SurfaceSample::matte(0.0, jc, JOINT_ROUGHNESS);
@@ -188,8 +204,10 @@ impl SurfaceCell for PlankCell<'_> {
 
         // Anisotropic grain: slow along the board (U, shifted per plank so
         // neighbours do not line up), fast across it (V).
-        let u_grain = (u + row.phase * 0.7).rem_euclid(1.0);
-        let v_grain = row.v_grain + warp;
+        let u_grain = (u + board.phase * 0.7 + length as f64 * 0.31).rem_euclid(1.0);
+        // Each plank starts its grain at its own place on the circle, and
+        // crosses it board edge to board edge.
+        let v_grain = board.phase + v_frac * GRAIN_TURNS_PER_BOARD + warp;
         let grain_raw = self.grain_noise.get_precomputed(
             (TAU * u_grain).cos() * self.g_freq_u,
             (TAU * u_grain).sin() * self.g_freq_u,
@@ -217,6 +235,9 @@ impl SurfaceCell for PlankCell<'_> {
             lerp(c.color_wood_dark[1], c.color_wood_light[1], color_t),
             lerp(c.color_wood_dark[2], c.color_wood_light[2], color_t),
         ];
+        let face =
+            self.pieces.face(u, v, (number as i64, length as i64)) * board.shade[length] as f32;
+        let color = color.map(|k| (k * face).clamp(0.0, 1.0));
 
         // ORM: knots and dark grain are rougher.
         SurfaceSample::matte(h_val, color, 0.50 + (1.0 - color_t) * 0.35)
@@ -256,26 +277,25 @@ impl PlankGenerator {
         grid
     }
 
-    /// The per-row table — see [`PlankRow`].
-    fn rows(&self, h: usize, plank_count: f64) -> Vec<PlankRow> {
+    /// The boards of the tile, with their shades laid evenly about one: the
+    /// few boards of a tile must not come out light or dark as a whole.
+    fn boards(&self, plank_count: f64) -> Vec<Board> {
         let c = &self.config;
-        let joint_half = c.joint_width * 0.5;
-        (0..h)
-            .map(|y| {
-                let v_scaled = y as f64 / h as f64 * plank_count;
-                let y_cell = v_scaled.floor() as i64;
-                let v_frac = v_scaled.fract();
-                let phase = cell_hash(y_cell, 0, c.seed);
-                PlankRow {
-                    phase,
-                    stagger_phase: cell_hash(y_cell, 1, c.seed) * c.stagger,
-                    in_joint: v_frac < joint_half || v_frac > 1.0 - joint_half,
-                    // Each plank starts its grain at its own place on the
-                    // circle, and crosses it board edge to board edge.
-                    v_grain: phase + v_frac * GRAIN_TURNS_PER_BOARD,
-                }
+        let mut boards: Vec<Board> = (0..plank_count.max(1.0) as i64)
+            .map(|i| Board {
+                phase: cell_hash(i, 0, c.seed),
+                stagger_phase: cell_hash(i, 1, c.seed) * c.stagger,
+                shade: std::array::from_fn(|k| cell_hash(i, 2 + k as i64, c.seed)),
             })
-            .collect()
+            .collect();
+        // Without end joints a plank is its first length alone.
+        let lengths = if c.stagger > 0.01 { LENGTHS } else { 1 };
+        let shades = || boards.iter().flat_map(|b| &b.shade[..lengths]);
+        let mean = shades().sum::<f64>() / (boards.len() * lengths) as f64;
+        for shade in boards.iter_mut().flat_map(|b| &mut b.shade) {
+            *shade = 1.0 + 2.0 * BOARD_SHADES * (*shade - mean);
+        }
+        boards
     }
 
     fn generate_inner(
@@ -292,13 +312,23 @@ impl PlankGenerator {
         let (w, h) = (width as usize, height as usize);
 
         let knot_grid = self.knot_grid(w, h, plank_count);
-        let rows = self.rows(h, plank_count);
+        let boards = self.boards(plank_count);
+        // Grain lines across all the boards, and so to a texel.
+        let lines = GRAIN_TURNS_PER_BOARD * TAU * c.grain_scale * plank_count;
+        let grain_noise = self.grain_noise.held_at(lines / f64::from(height));
         let cell = PlankCell {
             config: c,
             fbm_warp: &self.fbm_warp,
-            grain_noise: &self.grain_noise,
+            grain_noise: &grain_noise,
             knot_grid: &knot_grid,
-            rows: &rows,
+            boards: &boards,
+            pieces: Pieces::new(
+                (LENGTHS as f64, plank_count),
+                c.joint_width / plank_count.max(1.0),
+                SAWN,
+                w.min(h),
+                c.seed,
+            ),
             g_freq_u: c.grain_scale * GRAIN_ALONG_RATIO,
             g_freq_v: c.grain_scale,
             width: w,

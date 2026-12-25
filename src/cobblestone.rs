@@ -162,7 +162,12 @@ impl CobblestoneGenerator {
 
         // Toroidal FBM for stone-surface micro-detail.
         let mut surf_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.surf_noise, width, height, &mut surf_grid);
+        sample_grid_into(
+            &self.surf_noise.held_by(width, height),
+            width,
+            height,
+            &mut surf_grid,
+        );
 
         let scale = c.scale.round().max(1.0);
         let cell = CobblestoneCell {

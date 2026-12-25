@@ -11,7 +11,7 @@ crate, which re-exports this crate wholesale.
 
 ## What you get
 
-- **61 generators** covering building materials (brick, ashlar, plank,
+- **64 generators** covering building materials (brick, ashlar, plank,
   stucco, metal, enamel, roof tile, log wall, dry stone, …), natural
   surfaces (rock, ground, sand, snow, ice, lava, cracked earth, gravel, …),
   vegetation (bark, leaf, grass, moss, lichen, cactus, forest floor, …),
@@ -23,7 +23,7 @@ crate, which re-exports this crate wholesale.
   chains with type-correct filtering (linear-light for sRGB, renormalising
   for normals).
 - **Seamless tiling**: surface generators sample noise on a 4-D torus
-  ([`ToroidalNoise`]), so every tileable texture wraps perfectly at all four
+  ([`ToroidalNoise`]) or on a flat lattice that wraps, so every tileable texture wraps perfectly at all four
   edges — no seams, no mirroring tricks.
 - **Sprite atlases**: card generators can bake an `N × M` atlas of shape
   variants of the same configuration in a single image, for per-particle
@@ -118,6 +118,15 @@ wrapper crate consumes via the `for_each_generator!` macro. Two kinds:
   iron grille, leaf, leaf sprite, log end, needle, petal, puff, reed, ring,
   shard, snowflake, soft disc, spark, stained glass, twig, window
 
+Three more kinds, all of them surfaces, are in a table of their own,
+`for_each_unlisted_generator!`, and are reached through
+[`unlisted::Unlisted`](src/unlisted.rs): **foliage** (hedge, ivy, creeper, in
+autumn too), **panel** (hull, enamel, container, tech, with hazard stripes if
+wanted) and **facade** (a house front with lit windows). An application that
+saves the names of the listed kinds in its records can take these without
+locking its older builds out of them; the docs of
+[`registry`](src/registry.rs) tell why.
+
 Each module follows the same shape: a serde-serializable `*Config` struct
 with documented fields and sensible `Default`s, plus a `*Generator` that
 implements [`TextureGenerator`].
@@ -134,6 +143,16 @@ implements [`TextureGenerator`].
   layout with selectable distance metric and site jitter. Plus `stripe`,
   a seamless oriented wave field (sine / triangle / sawtooth / square,
   warpable into flowing grain) for wood, brushed metal and fabric ribs.
+- `lattice` (private) - the flat wrapping noise and the things drawn on it
+  that the generators redrawn in 0.8.2 are made of: broken faces, stones,
+  straws, blades. Takes cells to the tile, not a radius, and ends its octaves
+  where the picture can no longer hold them.
+- `drawing` (private) - a surface drawn whole before it is packed, so that its
+  mean colour can be held and wide dark patches, which show the repeat along a
+  wall, evened out.
+- `pieces` (private) - what laid pieces share (brick, plank, shingle, pavers,
+  ashlar, roof tile): joints that sway a little, faces with shades of their
+  own.
 - [`surface`](src/surface.rs) / [`sprite`](src/sprite.rs) — shared drivers
   for the tileable-surface and sprite-atlas families (buffer packing,
   normal derivation, atlas layout).
@@ -154,9 +173,14 @@ implements [`TextureGenerator`].
   texels without writing them. Natural surfaces are deliberately
   excluded — sand, snow, moss, bark and their kin already read as
   weathered, and a second ageing pass over them fights the generator
-  rather than helping it - fur among them; `bark`, `leaf`, `log_end` and `twig` are the
-  four modules that still hand-roll a pixel loop, and nothing is waiting
+  rather than helping it - fur among them; `leaf`, `log_end` and `twig` are the
+  three modules that still hand-roll a pixel loop, and nothing is waiting
   on them.
+- [`fire_book`](src/fire_book.rs) — flipbooks of fire and smoke: a calm
+  flame, licking tongues, a roaring sheet, a jet and a rolling puff, each
+  one image of consecutive moments that loop (a puff plays once). A flame is
+  stored as heat and coloured by a ramp, up to four seeds an image. Not in
+  the registry: a book is an animation, not a material.
 - [`hex_blend`](src/hex_blend.rs) — bake-time de-repetition: rebuilds a
   tileable texture as a tile with no structure wider than a chosen cell, by
   blending three randomly windowed copies of an example on a hexagonal
@@ -183,12 +207,21 @@ implements [`TextureGenerator`].
 
 1. Write the module: a config struct (serde + `Default`) and a
    `TextureGenerator` impl, with tests.
-2. Add one row to the table in [`src/registry.rs`](src/registry.rs)
-   (pick `Surface` or `Card`).
-3. Add one entry per field to `for_each_texture_field!` in
+2. Add one row to `for_each_unlisted_generator!` in
+   [`src/registry.rs`](src/registry.rs) (pick `Surface` or `Card`).  A row in
+   the listed table is a new record type to an application that saves those
+   names.
+3. Add one entry per field to `for_each_unlisted_texture_field!` in
    [`src/registry.rs`](src/registry.rs) — the range, the mutation step
    and the UI label, authored once.
 4. Add it to the roster table above.
+
+## Redrawing a generator
+
+A generator may be drawn anew, but the worlds it lies in stay as they are:
+`tests/worlds_keep_their_look.rs` holds the mean colour and the size of the
+features of every redrawn kind over settings that are really used. Judge a
+drawing by eye as well, tiled and lit from the side, at 256 texels.
 
 ## License
 

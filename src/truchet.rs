@@ -190,7 +190,12 @@ impl TruchetGenerator {
         let c = &self.config;
 
         let mut mottle = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.mottle, width, height, &mut mottle);
+        sample_grid_into(
+            &self.mottle.held_by(width, height),
+            width,
+            height,
+            &mut mottle,
+        );
 
         let cell = TruchetCell {
             config: c,

@@ -37,7 +37,7 @@
 //! `f64::clamp` propagates it rather than resolving it, so it is mapped to
 //! the envelope minimum. Infinities need no special case — they clamp.
 
-use crate::for_each_texture_field;
+use crate::{for_each_texture_field, for_each_unlisted_texture_field};
 
 /// Put every field of a config back inside its envelope.
 ///
@@ -125,6 +125,7 @@ macro_rules! impl_clamp_to_envelope {
 }
 
 for_each_texture_field!(impl_clamp_to_envelope);
+for_each_unlisted_texture_field!(impl_clamp_to_envelope);
 
 // --- tests ------------------------------------------------------------------
 
@@ -211,10 +212,11 @@ mod tests {
         }
 
         for_each_texture_field!(check_rows);
+        for_each_unlisted_texture_field!(check_rows);
 
         assert_eq!(
-            checked, 629,
-            "629 numeric rows: 295 f64 + 138 color3 + 101 f32 + 69 usize + 26 f64_round. \
+            checked, 670,
+            "670 numeric rows: 309 f64 + 152 color3 + 106 f32 + 77 usize + 26 f64_round. \
              A row that stopped being checked means an arm matched the wrong kind."
         );
     }
@@ -267,6 +269,7 @@ mod tests {
         }
 
         for_each_texture_field!(collect);
+        for_each_unlisted_texture_field!(collect);
         out
     }
 
@@ -295,6 +298,6 @@ mod tests {
     /// Every config in the registry reaches the assertions above.
     #[test]
     fn every_config_has_an_envelope() {
-        assert_eq!(every_config_clamped_twice().len(), 66);
+        assert_eq!(every_config_clamped_twice().len(), 66 + 3);
     }
 }

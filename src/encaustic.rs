@@ -179,7 +179,12 @@ impl EncausticGenerator {
 
         // Toroidal glaze FBM: low-frequency surface waviness from hand-firing.
         let mut glaze_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.glaze_noise, width, height, &mut glaze_grid);
+        sample_grid_into(
+            &self.glaze_noise.held_by(width, height),
+            width,
+            height,
+            &mut glaze_grid,
+        );
 
         let cell = EncausticCell {
             config: c,

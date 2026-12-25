@@ -12,10 +12,11 @@
 
 use noise::{Fbm, MultiFractal, Perlin};
 
-use crate::math::cell_hash;
+use crate::math::{cell_hash, smoothstep};
 use crate::{
     generator::{TextureError, TextureGenerator, TextureMap, Workspace, validate_dimensions},
     noise::{ToroidalNoise, normalize, sample_grid_into},
+    pieces::Pieces,
     surface::{SurfaceCell, SurfaceSample, generate_surface_weathered, lerp},
     weathering::WeatheringConfig,
 };
@@ -36,7 +37,7 @@ pub struct ShingleConfig {
     /// Horizontal stagger of alternate rows as a fraction of shingle width
     /// \[0, 1\].  `0.5` = running bond.
     pub stagger: f64,
-    /// Moss / algae growth intensity on the lower exposed edge \[0, 1\].
+    /// Moss / algae growth intensity under each butt \[0, 1\].
     pub moss_level: f64,
     /// Primary tile colour in linear RGB \[0, 1\].
     pub color_tile: [f32; 3],
@@ -111,61 +112,89 @@ struct ShingleCell<'a> {
     config: &'a ShingleConfig,
     surf_grid: &'a [f64],
     moss_grid: &'a [f64],
+    /// Sway of the edges and shades of the faces.
+    pieces: Pieces,
+    /// What makes the shingles up for the dark past their rounded butts.
+    rounded_light: f32,
     /// `scale` rounded to the nearest integer so the grid tiles exactly.
     scale: f64,
-    /// Exposed (visible) fraction of each shingle from the bottom.
+    /// `stagger` moved to the nearest one that `scale` rows bring round to a
+    /// whole number of shingles, so the bond goes on across the V seam.
+    ///
+    /// Taken as a share of a shingle, as [`ShingleConfig::stagger`] says.  It
+    /// was taken as a share of the whole tile, which for the usual half and
+    /// an even count is no stagger at all; nobody saw it while no slit was
+    /// drawn between two shingles.
+    stagger: f64,
+    /// How far down a row its surface climbs before it lies flat.
     exposed: f64,
     width: usize,
 }
 
-/// Thin grout / shadow band at the bottom of each exposed portion.
+/// Thin shadow band at the head of each row, under the butt above.
 const GROUT_FRAC: f64 = 0.06;
+
+/// How far the corners of a wholly rounded butt are drawn back, as a share of
+/// the row.
+const ROUNDING: f64 = 0.35;
+
+/// How much darker it is past a rounded butt.
+const PAST_DARK: f64 = 0.5;
+
+/// Half the slit between two shingles, as a share of a shingle.
+const SLIT: f64 = 0.045;
+
+/// How much darker the slit is than the shingles beside it, and what makes the
+/// shingles up for it, so that slits do not darken a roof.
+const SLIT_DARK: f32 = 0.6;
+const SLIT_LIGHT: f32 = 1.0 + SLIT_DARK * SLIT as f32;
+
+/// How far from factory-made the shingles are, for [`Pieces`].
+const SPLIT: f64 = 0.55;
 
 impl SurfaceCell for ShingleCell<'_> {
     fn sample(&self, x: u32, y: u32, u: f64, v: f64) -> SurfaceSample {
         let c = self.config;
 
-        let v_scaled = v * self.scale;
+        let (lu, lv) = self.pieces.lay(u, v);
+        let v_scaled = lv * self.scale;
         let row_id = v_scaled.floor() as i64;
-        let v_frac = v_scaled.fract(); // 0 = bottom of cell, 1 = top
+        let v_frac = v_scaled.fract(); // 0 = head, 1 = butt: V runs down the slope
 
-        // Stagger: shift U by row_id × stagger so alternate rows offset.
-        let u_stagger = (u + row_id as f64 * c.stagger).rem_euclid(1.0);
+        // Stagger: shift U by row_id × stagger shingles so alternate rows
+        // offset.
+        let u_stagger = (lu + row_id as f64 * self.stagger / self.scale).rem_euclid(1.0);
         let col_id = (u_stagger * self.scale).floor() as i64;
         let u_frac = (u_stagger * self.scale).fract(); // 0..1 within shingle cell
 
         // Per-shingle colour variance hash.
         let cv = cell_hash(col_id, row_id, c.seed);
 
-        // ── Height ramp ──────────────────────────────────────────────
-        // The sawtooth ramp: 0 at the exposed bottom edge, ramps up to 1
-        // at the top.  Only the [0, exposed] portion is visible; above
-        // that is hidden under the shingle from the row above.
+        // Height ramp: 0 at the head, where the butt of the course above has
+        // just ended, up to 1 where the shingle lies on the one below it, and
+        // on at that height to its own butt.
         let ramp = (v_frac / self.exposed).clamp(0.0, 1.0);
 
-        // ── Shape function ───────────────────────────────────────────
-        // `shape_profile=0`: pure ramp (square / flat shingle).
-        // `shape_profile=1`: scalloped — carve a half-circle from the
-        //   bottom corners so the exposed edge is convex in the middle.
+        // The butt: straight for `shape_profile` 0, rounded off at both
+        // corners toward 1.  Past it the shingle underneath shows, in shade.
         let dx = (u_frac - 0.5).abs() * 2.0; // 0 at centre, 1 at edge
-        let scallop_drop = c.shape_profile
-            * (1.0 - (1.0 - dx * dx).sqrt()) // half-circle profile
-            * (1.0 - ramp).powi(2); // only affects bottom edge
-        let ramp_shaped = (ramp - scallop_drop).clamp(0.0, 1.0);
+        let butt = 1.0 - ROUNDING * c.shape_profile * (1.0 - (1.0 - dx * dx).sqrt());
+        let past = v_frac > butt;
+        let ramp_shaped = if past { 0.0 } else { ramp };
 
-        // ── Grout / shadow line ──────────────────────────────────────
-        let in_grout = v_frac < GROUT_FRAC && ramp_shaped < 0.15;
+        // The shadow the butt above throws on the head.
+        let in_grout = v_frac < GROUT_FRAC && ramp < 0.15;
 
         let idx = y as usize * self.width + x as usize;
         let surf = normalize(self.surf_grid[idx]);
         let moss_raw = normalize(self.moss_grid[idx]);
 
-        // Moss grows on the lower exposed portion of each shingle.
+        // Moss sits where it is damp: at the head, under the butt above.
         let moss_weight =
             c.moss_level * moss_raw * (1.0 - ramp_shaped).powi(3) * (1.0 - in_grout as i32 as f64);
 
         if in_grout {
-            // Grout / shadow line between rows.  The pre-driver code wrote
+            // Shadow line between rows.  The pre-driver code wrote
             // the roughness byte as `(0.92 * 255.0) as u8` — truncation to
             // 234 — so express it as 234/255 for the driver's rounding to
             // reproduce the same byte.
@@ -174,12 +203,20 @@ impl SurfaceCell for ShingleCell<'_> {
             // Shingle surface with micro-detail and moss.
             let h_val = (ramp_shaped * (0.9 + surf * 0.1) - moss_weight * 0.05).clamp(0.0, 1.0);
 
+            // The slit between two shingles of a course.
+            let slit = smoothstep(1.0 - 2.0 * SLIT, 1.0, dx);
+            let h_val = h_val * (1.0 - 0.35 * slit);
+            let face = self.pieces.face(u, v, (col_id, row_id))
+                * (SLIT_LIGHT - SLIT_DARK * slit as f32)
+                * self.rounded_light
+                * if past { 1.0 - PAST_DARK as f32 } else { 1.0 };
+
             // Tile colour: jitter per cell, darken with moss.
             let jitter = (cv - 0.5) * 0.12;
             let moss_green = [0.15f32, 0.28, 0.10];
-            let base_r = (c.color_tile[0] + jitter as f32).clamp(0.0, 1.0);
-            let base_g = (c.color_tile[1] + jitter as f32 * 0.8).clamp(0.0, 1.0);
-            let base_b = (c.color_tile[2] + jitter as f32 * 0.5).clamp(0.0, 1.0);
+            let base_r = ((c.color_tile[0] + jitter as f32) * face).clamp(0.0, 1.0);
+            let base_g = ((c.color_tile[1] + jitter as f32 * 0.8) * face).clamp(0.0, 1.0);
+            let base_b = ((c.color_tile[2] + jitter as f32 * 0.5) * face).clamp(0.0, 1.0);
             let color = [
                 lerp(base_r, moss_green[0], moss_weight as f32),
                 lerp(base_g, moss_green[1], moss_weight as f32),
@@ -206,17 +243,43 @@ impl ShingleGenerator {
 
         // Surface micro-detail FBM (toroidal for seamless tiling).
         let mut surf_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.surf_noise, width, height, &mut surf_grid);
+        sample_grid_into(
+            &self.surf_noise.held_by(width, height),
+            width,
+            height,
+            &mut surf_grid,
+        );
 
         // Moss noise — low frequency, toroidal.
         let mut moss_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.moss_noise, width, height, &mut moss_grid);
+        sample_grid_into(
+            &self.moss_noise.held_by(width, height),
+            width,
+            height,
+            &mut moss_grid,
+        );
 
+        let rows = c.scale.round().max(1.0);
         let cell = ShingleCell {
             config: c,
             surf_grid: &surf_grid,
             moss_grid: &moss_grid,
+            pieces: Pieces::new(
+                (c.scale.round(), c.scale.round()),
+                2.0 * SLIT / c.scale.round().max(1.0),
+                SPLIT,
+                width.min(height) as usize,
+                c.seed,
+            ),
             scale: c.scale.round(),
+            stagger: (rows * c.stagger).round() / rows,
+            // The part of a row past a wholly rounded butt is what a circle
+            // leaves of the square round it.
+            rounded_light: (1.0
+                + PAST_DARK
+                    * ROUNDING
+                    * c.shape_profile.clamp(0.0, 1.0)
+                    * (1.0 - std::f64::consts::FRAC_PI_4)) as f32,
             exposed: (1.0 - c.overlap).clamp(0.05, 1.0),
             width: width as usize,
         };

@@ -41,6 +41,8 @@
 //! [`WeatheringConfig::default`] switches every layer off — so a config that
 //! embeds weathering but never enables it costs nothing at all.
 
+use std::f64::consts::TAU;
+
 use noise::{Fbm, MultiFractal, Perlin};
 
 use crate::math::smoothstep;
@@ -659,7 +661,11 @@ fn streak_mask(
     let rows = c.length.clamp(0.0, 1.0) * h as f64;
     let decay = if rows > 0.0 { (-1.0 / rows).exp() } else { 0.0 };
     let density = c.density.clamp(0.0, 1.0) as f64;
-    let wander = noise_grid(w, h, cfg.seed.wrapping_add(0x0D19), 6.0, 2);
+    // About nine swings to the tile, of a width at which the steepest moves
+    // `wander` texels to the row.
+    const SWINGS: f64 = 9.0;
+    let wander = noise_grid(w, h, cfg.seed.wrapping_add(0x0D19), SWINGS / TAU, 2);
+    let swing = c.wander.max(0.0) * h as f64 / (SWINGS * 3.0);
     let gate = noise_grid(w, h, cfg.seed.wrapping_add(0x57EA), 3.0, 1);
 
     // Sources: convex *horizontal* lips, thinned so only some actually run.
@@ -677,22 +683,38 @@ fn streak_mask(
         }
     }
 
+    // Each run follows a path that swings slowly from side to side, and takes
+    // from the row above the column its own path passed there.  Rounding the
+    // swing row by row instead, as this did, rounds a half to nothing: every
+    // run fell dead straight and the wall below a ledge read as a bar code.
+    let row_shift = |x: usize, y: usize| {
+        let path = |y: usize| (wander[y * w + x] * swing).round() as i64;
+        path((y + h - 1) % h) - path(y)
+    };
     let mut mask = source.clone();
     for _ in 0..2 {
         for y in 0..h {
             let row = y * w;
             let prev = ((y + h - 1) % h) * w;
             for x in 0..w {
-                // Wander: inherit from a neighbouring column so runs drift
-                // instead of falling in dead-straight lines.
-                let drift = (wander[row + x] * c.wander).round() as i64;
-                let sx = (x as i64 + drift).rem_euclid(w as i64) as usize;
+                let sx = (x as i64 + row_shift(x, y)).rem_euclid(w as i64) as usize;
                 mask[row + x] = source[row + x].max(mask[prev + sx] * decay);
             }
         }
     }
 
-    mask
+    // Water spreads as it runs.  A source is as narrow as the texels its lip
+    // happens to have, and one texel's stain is a drawn line.
+    let reach = (w / 128).max(1);
+    let span = (2 * reach + 1) as f64;
+    let mut soft = vec![0.0; w * h];
+    for (out, line) in soft.chunks_mut(w).zip(mask.chunks(w)) {
+        for (x, slot) in out.iter_mut().enumerate() {
+            let sum: f64 = (0..=2 * reach).map(|d| line[(x + w + d - reach) % w]).sum();
+            *slot = sum / span;
+        }
+    }
+    soft
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────
@@ -702,7 +724,8 @@ fn noise_grid(w: usize, h: usize, seed: u32, scale: f64, octaves: usize) -> Vec<
     let fbm = Fbm::<Perlin>::new(seed).set_octaves(octaves.clamp(1, 8));
     let noise = ToroidalNoise::new(fbm, scale.max(0.1));
     let mut out = Vec::new();
-    sample_grid_into(&noise, w as u32, h as u32, &mut out);
+    let (width, height) = (w as u32, h as u32);
+    sample_grid_into(&noise.held_by(width, height), width, height, &mut out);
     out
 }
 

@@ -282,7 +282,7 @@ impl ParquetGenerator {
         let c = &self.config;
 
         let mut warp = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.warp, width, height, &mut warp);
+        sample_grid_into(&self.warp.held_by(width, height), width, height, &mut warp);
 
         // Herringbone repeats every `2 · length` cells, so the cell count has
         // to be a whole number of those or the figure breaks at the seam.

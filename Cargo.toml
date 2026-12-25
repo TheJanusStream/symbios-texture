@@ -1,6 +1,6 @@
 [package]
 name = "symbios-texture"
-version = "0.8.1"
+version = "0.8.2"
 edition = "2024"
 authors = ["Janus"]
 description = "Procedural texture generation core for bevy_symbios_texture."
@@ -15,10 +15,8 @@ noise = "0.9"
 rand = { version = "0.9", default-features = false, features = ["std", "std_rng"] }
 rayon = "1.11"
 serde = { version = "1.0", features = ["derive", "rc"] }
-symbios-genetics = "0.2"
-
-[dev-dependencies]
 serde_json = "1.0"
+symbios-genetics = "0.2"
 
 # One place for crate-wide policy, applied to tests and benches too.
 [lints.rust]

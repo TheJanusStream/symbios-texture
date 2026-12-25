@@ -1,26 +1,16 @@
 //! Asphalt / tarmac texture generator.
 //!
-//! The algorithm:
-//!  1. Three toroidal FBM grids are precomputed at different frequency bands:
-//!     - `macro_grid`: low-frequency large-area staining (oil patches, weathering).
-//!     - `micro_grid`: mid-frequency micro-texture roughness (aggregate matrix).
-//!     - `aggregate_grid`: high-frequency fleck noise for individual stone chips.
-//!  2. For each pixel the aggregate grid is threshold-tested: pixels above
-//!     `(1.0 - aggregate_density)` are classified as exposed aggregate stones.
-//!     These appear as bright, slightly raised flecks in a dark binder matrix.
-//!  3. The macro noise drives a stain factor that subtly lightens or darkens the
-//!     asphalt base, simulating oil drips, water staining, and UV bleaching.
-//!  4. Height is dominated by micro-texture, with aggregate stones sitting
-//!     fractionally proud of the surrounding binder.
-//!  5. ORM: high roughness throughout (asphalt is never shiny), zero metallic,
-//!     with micro-variation reducing roughness slightly at peak elevations.
+//! Chips of stone of two sizes, most of them still under a skin of binder
+//! and some worn bare, in a dark binder with stains across it.
 
-use noise::{Fbm, MultiFractal, Perlin};
+use std::f64::consts::TAU;
 
 use crate::{
+    drawing::{Drawing, Texel, between, mean_over_noise},
     generator::{TextureError, TextureGenerator, TextureMap, Workspace, validate_dimensions},
-    noise::{ToroidalNoise, normalize, sample_grid_into},
-    surface::{SurfaceCell, SurfaceSample, generate_surface_weathered, lerp},
+    lattice::{Cells, Turn, fbm},
+    math::{cell_hash, smoothstep},
+    surface::generate_surface_weathered,
     weathering::WeatheringConfig,
 };
 
@@ -74,146 +64,97 @@ impl Default for AsphaltConfig {
 
 /// Procedural asphalt / tarmac texture generator.
 ///
-/// Drives [`TextureGenerator::generate`] using an [`AsphaltConfig`].  Construct
+/// Drives [`TextureGenerator::generate`] using a [`AsphaltConfig`].  Construct
 /// via [`AsphaltGenerator::new`] and call `generate` directly, or spawn a
 /// `PendingTexture::asphalt` task for non-blocking generation.
-///
-/// Noise objects are built in the constructor so that calling `generate`
-/// multiple times (e.g. producing size variants of the same material)
-/// does not repeat the initialisation cost.
 pub struct AsphaltGenerator {
     config: AsphaltConfig,
-    macro_noise: ToroidalNoise<Fbm<Perlin>>,
-    micro_noise: ToroidalNoise<Fbm<Perlin>>,
-    agg_noise: ToroidalNoise<Fbm<Perlin>>,
 }
+
+/// How much steeper these heights are taken than the ones of 0.8.1 were, for
+/// the same `normal_strength`.
+const RELIEF: f32 = 1.5;
 
 impl AsphaltGenerator {
     /// Create a new generator with the given configuration.
-    ///
-    /// Builds the noise objects up front so that repeated
-    /// calls to [`generate`](TextureGenerator::generate) skip initialisation.
     pub fn new(config: AsphaltConfig) -> Self {
-        let fbm_macro: Fbm<Perlin> = Fbm::new(config.seed).set_octaves(3);
-        let macro_noise = ToroidalNoise::new(fbm_macro, config.scale);
-        let fbm_micro: Fbm<Perlin> = Fbm::new(config.seed.wrapping_add(50)).set_octaves(4);
-        let micro_noise = ToroidalNoise::new(fbm_micro, config.scale * 3.0);
-        let fbm_agg: Fbm<Perlin> = Fbm::new(config.seed.wrapping_add(200)).set_octaves(2);
-        let agg_noise = ToroidalNoise::new(fbm_agg, config.aggregate_scale);
-        Self {
-            config,
-            macro_noise,
-            micro_noise,
-            agg_noise,
-        }
+        Self { config }
     }
-}
 
-/// Per-generation sampler: three precomputed FBM grids + config.
-struct AsphaltCell<'a> {
-    config: &'a AsphaltConfig,
-    macro_grid: &'a [f64],
-    micro_grid: &'a [f64],
-    aggregate_grid: &'a [f64],
-    /// `1 - clamped aggregate_density`; precomputed so the mask threshold
-    /// never goes degenerate.
-    agg_threshold: f64,
-    width: usize,
-}
-
-impl SurfaceCell for AsphaltCell<'_> {
-    fn sample(&self, x: u32, y: u32, _u: f64, _v: f64) -> SurfaceSample {
-        let c = self.config;
-        let idx = y as usize * self.width + x as usize;
-
-        // Normalise all three grids to [0, 1].
-        let macro_v = normalize(self.macro_grid[idx]);
-        let micro_v = normalize(self.micro_grid[idx]);
-        let agg_v = normalize(self.aggregate_grid[idx]);
-
-        // Aggregate fleck: pixels above threshold are exposed stone chips.
-        let is_agg = agg_v > self.agg_threshold;
-
-        // Stain factor: macro noise drives subtle lightening / darkening.
-        // Centred at 0.5 so the mean effect is neutral.
-        let stain = (macro_v - 0.5) * c.stain_level;
-
-        // Height: micro-texture for the binder matrix; aggregate sits proud.
-        let agg_bump = if is_agg { 0.3 } else { 0.0 };
-        let height = (micro_v * 0.7 + agg_bump).clamp(0.0, 1.0);
-
-        // Colour: bright stone flecks or stain-modulated asphalt base.
-        let color = if is_agg {
-            // Aggregate: slight micro-variation on the stone colour.
-            let brightness = lerp(0.85, 1.0, micro_v as f32);
-            [
-                c.color_aggregate[0] * brightness,
-                c.color_aggregate[1] * brightness,
-                c.color_aggregate[2] * brightness,
-            ]
-        } else {
-            // Asphalt binder: stain shifts the base colour slightly.
-            let stain_f = stain as f32;
-            [
-                (c.color_base[0] + stain_f).clamp(0.0, 1.0),
-                (c.color_base[1] + stain_f).clamp(0.0, 1.0),
-                (c.color_base[2] + stain_f).clamp(0.0, 1.0),
-            ]
-        };
-
-        // ORM: asphalt is uniformly rough; micro peaks are fractionally
-        // smoother (exposed surface facets of the aggregate matrix).
-        let rough = (c.roughness - micro_v * 0.1).clamp(0.0, 1.0) as f32;
-
-        SurfaceSample::matte(height, color, rough)
+    /// The old chips were what stood over a threshold of a noise, which at
+    /// most settings was next to nothing.
+    fn mean(&self) -> [f64; 3] {
+        let c = &self.config;
+        let over = 1.0 - c.aggregate_density.clamp(0.01, 0.99);
+        let chips = mean_over_noise(2, |t| f64::from(u8::from(t > over)));
+        std::array::from_fn(|k| {
+            let stained =
+                |t: f64| (f64::from(c.color_base[k]) + (t - 0.5) * c.stain_level).max(0.0);
+            let binder = mean_over_noise(3, stained);
+            binder + (f64::from(c.color_aggregate[k]) * 0.925 - binder) * chips
+        })
     }
-}
 
-impl AsphaltGenerator {
+    fn draw(&self, width: u32, height: u32) -> Drawing {
+        let c = &self.config;
+        let s = c.seed;
+        let texels = width.min(height) as usize;
+        let stains = (TAU * c.scale * 0.35).max(6.0);
+        // A chip needs three texels to be a chip.
+        let chips = (TAU * c.aggregate_scale * 0.6)
+            .min(texels as f64 / 3.4)
+            .max(8.0);
+        let large = Cells::new(chips * 0.62, Turn::SOME, s ^ 0x91);
+        let small = Cells::new(chips, Turn::MOST, s ^ 0x92);
+        let share = (0.35 + c.aggregate_density.clamp(0.0, 0.5)).min(0.9);
+        let bare = c.aggregate_density.clamp(0.0, 0.5) * 1.5;
+
+        Drawing::new(width, height, |x, y, u, v| {
+            let stain = fbm(u, v, stains, 5, s ^ 0x93, texels);
+            let speck = cell_hash(i64::from(x), i64::from(y), s ^ 0x94) - 0.5;
+            let a = large.lump(u, v, share * 0.7, 0.52);
+            let b = small.lump(u, v, share, 0.50);
+            let chip = if a.height >= b.height { a } else { b };
+            // Its number says how far traffic has worn the binder off it.
+            let worn = smoothstep(1.0 - bare - 0.15, 1.05 - bare, chip.tone);
+            let top = smoothstep(0.30, 0.65, chip.height);
+
+            // Stains are a share of the binder's own lightness: taken off as
+            // they were, a fixed amount turned the darker binders black.
+            let own =
+                1.0 + 1.1 * c.stain_level * stain + 0.35 * speck + 0.30 * top * (chip.tone - 0.4)
+                    - 0.35 * (1.0 - smoothstep(0.0, 0.35, chip.height));
+            let binder = c.color_base.map(|k| k * own.max(0.15) as f32);
+            let stone = c
+                .color_aggregate
+                .map(|k| k * (0.55 + 0.5 * cell_hash((chip.tone * 4096.0) as i64, 3, s)) as f32);
+            Texel {
+                height: (0.10 * stain + 0.22 * chip.height + 0.03 * speck) as f32,
+                color: between(binder, stone, 0.62 * worn * top),
+                roughness: (c.roughness - 0.10 * top - 0.06 * worn).clamp(0.0, 1.0) as f32,
+                occlusion: (0.72 + 0.28 * smoothstep(0.0, 0.4, chip.height)) as f32,
+            }
+        })
+    }
+
     fn generate_inner(
         &self,
         width: u32,
         height: u32,
-        mut ws: Option<&mut Workspace>,
+        ws: Option<&mut Workspace>,
     ) -> Result<TextureMap, TextureError> {
         validate_dimensions(width, height)?;
-        let c = &self.config;
-
-        // Macro stain / colour-variation FBM — low frequency for large blotches.
-        let mut macro_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.macro_noise, width, height, &mut macro_grid);
-
-        // Mid-frequency micro-texture — the fine granular surface of the binder.
-        let mut micro_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.micro_noise, width, height, &mut micro_grid);
-
-        // High-frequency aggregate fleck noise — sharp, fine-grained.
-        let mut aggregate_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.agg_noise, width, height, &mut aggregate_grid);
-
-        let cell = AsphaltCell {
-            config: c,
-            macro_grid: &macro_grid,
-            micro_grid: &micro_grid,
-            aggregate_grid: &aggregate_grid,
-            agg_threshold: 1.0 - c.aggregate_density.clamp(0.01, 0.99),
-            width: width as usize,
-        };
-        let result = generate_surface_weathered(
+        let mut drawing = self.draw(width, height);
+        drawing.even_out(0.12, 0.6);
+        drawing.hold_mean(self.mean());
+        generate_surface_weathered(
             width,
             height,
-            c.normal_strength,
-            ws.as_deref_mut(),
-            &cell,
-            &c.weathering,
-        );
-
-        if let Some(ws) = ws {
-            ws.return_grid(macro_grid);
-            ws.return_grid(micro_grid);
-            ws.return_grid(aggregate_grid);
-        }
-        result
+            self.config.normal_strength * RELIEF,
+            ws,
+            &drawing,
+            &self.config.weathering,
+        )
     }
 }
 

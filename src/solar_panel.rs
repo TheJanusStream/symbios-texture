@@ -225,7 +225,12 @@ impl SolarPanelGenerator {
         let c = &self.config;
 
         let mut crystal = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.crystal, width, height, &mut crystal);
+        sample_grid_into(
+            &self.crystal.held_by(width, height),
+            width,
+            height,
+            &mut crystal,
+        );
 
         let cell = SolarPanelCell {
             config: c,

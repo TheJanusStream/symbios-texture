@@ -1,25 +1,17 @@
-//! Wainscoting / wood-paneling texture generator.
+//! Wood-panelling (wainscoting) texture generator.
 //!
-//! The algorithm:
-//! 1. Precompute a toroidal grain FBM grid and a warp FBM grid over the whole
-//!    surface.  Both use `sample_grid_into` so torus coordinates are computed
-//!    once per row/column rather than once per pixel.
-//! 2. For each pixel, apply domain warp to the grain UV and bilinearly sample
-//!    the grain grid on the torus.
-//! 3. Determine which panel cell the pixel falls in, then classify it as frame
-//!    band, bevel transition, or recessed panel face using a simple margin
-//!    test.  This produces the structural height field.
-//! 4. The final height field adds a small fraction of grain micro-detail on top
-//!    of the structural height so the wood grain shows subtle surface relief.
-//! 5. Colour is a lerp between dark and light wood, driven purely by grain.
-//! 6. ORM: roughness varies slightly with grain; metallic is always 0.
+//! A frame of rails and stiles round raised panels.  The grain runs the way
+//! each piece of wood was cut: along the rails, up the stiles, and
+//! along the longer side of a panel.
 
-use noise::{Fbm, MultiFractal, Perlin};
+use std::f64::consts::TAU;
 
 use crate::{
+    drawing::{Drawing, Texel, between, mean_between},
     generator::{TextureError, TextureGenerator, TextureMap, Workspace, validate_dimensions},
-    noise::{ToroidalNoise, bilinear_sample_torus, normalize, sample_grid_into},
-    surface::{SurfaceCell, SurfaceSample, generate_surface_weathered, lerp},
+    lattice::{fbm, perlin},
+    math::{cell_hash, smoothstep},
+    surface::generate_surface_weathered,
     weathering::WeatheringConfig,
 };
 
@@ -74,156 +66,127 @@ impl Default for WainscotingConfig {
     }
 }
 
-/// Procedural wainscoting / wood-paneling texture generator.
+/// Procedural wood-panelling (wainscoting) texture generator.
 ///
 /// Drives [`TextureGenerator::generate`] using a [`WainscotingConfig`].  Construct
 /// via [`WainscotingGenerator::new`] and call `generate` directly, or spawn a
 /// `PendingTexture::wainscoting` task for non-blocking generation.
-///
-/// Noise objects are built in the constructor so that calling `generate`
-/// multiple times (e.g. producing size variants of the same material)
-/// does not repeat the initialisation cost.
 pub struct WainscotingGenerator {
     config: WainscotingConfig,
-    grain_noise: ToroidalNoise<Fbm<Perlin>>,
-    warp_noise: ToroidalNoise<Fbm<Perlin>>,
 }
+
+/// The heights carry their own scale: the old inset was drawn a tenth as deep as
+/// a panel is, which is why no panel was to be seen.
+const RELIEF: f32 = 1.0;
 
 impl WainscotingGenerator {
     /// Create a new generator with the given configuration.
-    ///
-    /// Builds the noise objects up front so that repeated
-    /// calls to [`generate`](TextureGenerator::generate) skip initialisation.
     pub fn new(config: WainscotingConfig) -> Self {
-        let grain_fbm: Fbm<Perlin> = Fbm::new(config.seed).set_octaves(5);
-        let grain_noise = ToroidalNoise::new(grain_fbm, config.grain_scale);
-        let warp_fbm: Fbm<Perlin> = Fbm::new(config.seed.wrapping_add(77)).set_octaves(3);
-        let warp_noise = ToroidalNoise::new(warp_fbm, config.grain_scale * 0.3);
-        Self {
-            config,
-            grain_noise,
-            warp_noise,
-        }
+        Self { config }
     }
-}
 
-/// Per-generation sampler: grain + warp grids and derived panel-layout
-/// constants.
-struct WainscotingCell<'a> {
-    config: &'a WainscotingConfig,
-    grain_grid: &'a [f64],
-    warp_grid: &'a [f64],
-    panels_x: usize,
-    panels_y: usize,
-    /// Half panel extents (cell-local) and bevel band width derived from
-    /// `frame_width`.
-    panel_hx: f64,
-    panel_hy: f64,
-    bevel_w: f64,
-    w: usize,
-    h: usize,
-}
-
-impl SurfaceCell for WainscotingCell<'_> {
-    fn sample(&self, x: u32, y: u32, u: f64, v: f64) -> SurfaceSample {
-        let c = self.config;
-        let idx = y as usize * self.w + x as usize;
-
-        // Domain warp: nudge U coordinate by warp FBM to bend grain lines.
-        let warp_u = normalize(self.warp_grid[idx]) - 0.5; // [-0.5, 0.5]
-        let warped_u = (u + warp_u * c.grain_warp * 0.1).rem_euclid(1.0);
-
-        // Bilinearly sample grain grid at warped position.
-        let grain_raw = bilinear_sample_torus(self.grain_grid, self.w, self.h, warped_u, v);
-        let grain_t = normalize(grain_raw); // [0, 1]
-
-        // Panel SDF classification.
-        // Local position within the cell, centered in [-0.5, 0.5].
-        let cell_u = (u * self.panels_x as f64).fract();
-        let cell_v = (v * self.panels_y as f64).fract();
-        let cx = cell_u - 0.5;
-        let cy = cell_v - 0.5;
-
-        // Distance from panel interior (positive = inside panel, away from frame).
-        let dist_to_frame_u = self.panel_hx - cx.abs();
-        let dist_to_frame_v = self.panel_hy - cy.abs();
-        let dist_inside = dist_to_frame_u.min(dist_to_frame_v);
-
-        let panel_height = if dist_inside < 0.0 {
-            // Frame band — highest surface.
-            1.0_f64
-        } else if dist_inside < self.bevel_w {
-            // Bevel ramp from frame height down to recessed panel face.
-            1.0 - (dist_inside / self.bevel_w) * c.panel_inset
-        } else {
-            // Recessed panel face.
-            1.0 - c.panel_inset
-        };
-
-        // Colour: dark-to-light lerp driven by grain.
-        let color = [
-            lerp(c.color_wood_dark[0], c.color_wood_light[0], grain_t as f32),
-            lerp(c.color_wood_dark[1], c.color_wood_light[1], grain_t as f32),
-            lerp(c.color_wood_dark[2], c.color_wood_light[2], grain_t as f32),
-        ];
-
-        // ORM: slightly rougher in the dark grain trenches.
-        let rough = (0.75 + grain_t * 0.1) as f32;
-
-        // Final height: structural panel height + tiny grain micro-detail.
-        SurfaceSample::matte(
-            (panel_height + grain_t * 0.05).clamp(0.0, 1.0),
-            color,
-            rough,
+    fn mean(&self) -> [f64; 3] {
+        mean_between(
+            self.config.color_wood_dark,
+            self.config.color_wood_light,
+            0.5,
         )
     }
-}
 
-impl WainscotingGenerator {
+    fn draw(&self, width: u32, height: u32) -> Drawing {
+        let c = &self.config;
+        let s = c.seed;
+        let texels = width.min(height) as usize;
+        let (nx, ny) = (c.panels_x.max(1), c.panels_y.max(1));
+        let frame = (c.frame_width * 0.5).clamp(0.01, 0.48);
+        // Grain lines across a board, and how slowly they change along it.
+        let across = (TAU * c.grain_scale * 0.8)
+            .min(texels as f64 / 3.0)
+            .max(6.0);
+        let along = (across * 0.08).max(2.0);
+        let bend = c.grain_warp * 0.05;
+        // The groove round a panel and the slope up to its raised field, as
+        // shares of the cell.
+        let groove = 0.018 + 0.05 * frame;
+        let slope = 0.35 * frame + 0.03;
+
+        // A panel's grain runs along its longer side.
+        let lying = ny > nx;
+
+        Drawing::new(width, height, |x, y, u, v| {
+            let (cu, cv) = (u * nx as f64, v * ny as f64);
+            let (px, py) = (cu.floor(), cv.floor());
+            let (dx, dy) = ((cu - px - 0.5).abs(), (cv - py - 0.5).abs());
+            let (in_u, in_v) = (0.5 - frame - dx, 0.5 - frame - dy);
+            let inside = in_u.min(in_v);
+            // Rails run between the stiles, as a joiner builds it.
+            let rail = in_u >= 0.0 && in_v < 0.0;
+            let seam = if inside < 0.0 && in_v < 0.0 {
+                1.0 - smoothstep(0.002, 0.008, in_u.abs())
+            } else {
+                0.0
+            };
+
+            // Each piece starts its grain somewhere else on the board.  The
+            // offset moves V, along the grain, so the tile still closes.
+            let piece = if rail {
+                cell_hash(py as i64 * 2 + i64::from(cv - py > 0.5), px as i64, s)
+            } else if inside < 0.0 {
+                cell_hash(px as i64 * 2 + i64::from(cu - px > 0.5), 91, s)
+            } else {
+                cell_hash(px as i64, 200 + py as i64, s)
+            };
+            let (a, b) = if rail || (inside >= 0.0 && lying) {
+                (v, u)
+            } else {
+                (u, v)
+            };
+            let b = b + piece;
+            let a = a + bend * fbm(a, b, 3.0, 3, s ^ 0xB1, texels);
+            let lines = perlin(a, b, across as i64, along as i64, s ^ 0xB2);
+            let fine = perlin(a, b, (across * 2.3) as i64, along as i64 * 2, s ^ 0xB3);
+            let broad = perlin(a, b, (across * 0.3) as i64 + 1, along as i64, s ^ 0xB4);
+            let speck = cell_hash(i64::from(x), i64::from(y), s ^ 0xB5) - 0.5;
+            let grain = 0.5
+                + 0.20 * lines
+                + 0.14 * fine
+                + 0.16 * broad
+                + 0.06 * speck
+                + 0.22 * (piece - 0.5);
+
+            // Down into the groove, then up the slope to the raised field.
+            let down = smoothstep(-0.004, groove * 0.5, inside);
+            let up = smoothstep(groove * 0.5, groove + slope, inside);
+            let height = c.panel_inset * (0.75 * up - down);
+            let dark = (down * (1.0 - smoothstep(groove * 0.4, groove * 1.6, inside))).max(seam);
+            let own = 1.0 - 0.45 * dark - 0.10 * down * (1.0 - up);
+            Texel {
+                height: (height * 9.0 + 0.05 * (grain - 0.5) - 0.05 * seam) as f32,
+                color: between(c.color_wood_dark, c.color_wood_light, grain.clamp(0.0, 1.1))
+                    .map(|k| k * own as f32),
+                roughness: (0.62 - 0.14 * (grain - 0.5) + 0.15 * dark).clamp(0.4, 1.0) as f32,
+                occlusion: (1.0 - 0.6 * dark) as f32,
+            }
+        })
+    }
+
     fn generate_inner(
         &self,
         width: u32,
         height: u32,
-        mut ws: Option<&mut Workspace>,
+        ws: Option<&mut Workspace>,
     ) -> Result<TextureMap, TextureError> {
         validate_dimensions(width, height)?;
-        let c = &self.config;
-
-        // Grain FBM: anisotropic-ish, high frequency across the grain direction.
-        let mut grain_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.grain_noise, width, height, &mut grain_grid);
-
-        // Warp FBM: low frequency, used to domain-warp the grain UV.
-        let mut warp_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.warp_noise, width, height, &mut warp_grid);
-
-        let fw = (c.frame_width * 0.5).clamp(0.0, 0.48);
-        let cell = WainscotingCell {
-            config: c,
-            grain_grid: &grain_grid,
-            warp_grid: &warp_grid,
-            panels_x: c.panels_x.max(1),
-            panels_y: c.panels_y.max(1),
-            panel_hx: 0.5 - fw,
-            panel_hy: 0.5 - fw,
-            bevel_w: fw * 0.3,
-            w: width as usize,
-            h: height as usize,
-        };
-        let result = generate_surface_weathered(
+        let mut drawing = self.draw(width, height);
+        drawing.hold_mean(self.mean());
+        generate_surface_weathered(
             width,
             height,
-            c.normal_strength,
-            ws.as_deref_mut(),
-            &cell,
-            &c.weathering,
-        );
-
-        if let Some(ws) = ws {
-            ws.return_grid(grain_grid);
-            ws.return_grid(warp_grid);
-        }
-        result
+            self.config.normal_strength * RELIEF,
+            ws,
+            &drawing,
+            &self.config.weathering,
+        )
     }
 }
 

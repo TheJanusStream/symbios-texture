@@ -16,6 +16,9 @@
 //! wire format can drive its mirror and its sanitiser from the same rows
 //! rather than keeping a copy of every range.
 //!
+//! Kinds that such an application must not take for listed ones stand in a
+//! second pair of tables; [`unlisted`] says why and is the way to them.
+//!
 //! It depends only on bevy-free crates (`noise`, `rand`, `rayon`, `serde`,
 //! `symbios-genetics`).  The Bevy-coupled plugin, async generation pool, asset
 //! adapters, resource cache, and egui UI live in the `bevy_symbios_texture`
@@ -32,6 +35,7 @@
 #[cfg(doctest)]
 pub struct ReadmeDoctests;
 
+mod address;
 pub mod ashlar;
 pub mod asphalt;
 pub mod bark;
@@ -44,14 +48,18 @@ pub mod cobblestone;
 pub mod concrete;
 pub mod corrugated;
 pub mod cracked_earth;
+mod drawing;
 pub mod dry_stone;
 pub mod enamel;
 pub mod encaustic;
 pub mod envelope;
 pub mod fabric;
+pub mod facade;
 pub mod fingerprint;
+pub mod fire_book;
 pub mod flame;
 pub mod flower;
+pub mod foliage;
 pub mod forest_floor;
 pub mod frond;
 pub mod fur;
@@ -64,6 +72,7 @@ pub mod hex_blend;
 mod hex_lattice;
 pub mod ice;
 pub mod iron_grille;
+mod lattice;
 pub mod lava;
 pub mod leaf;
 pub mod leaf_sprite;
@@ -79,9 +88,11 @@ pub mod noise;
 pub mod normal;
 pub mod obsidian;
 pub mod palette;
+pub mod panel;
 pub mod parquet;
 pub mod pavers;
 pub mod petal;
+mod pieces;
 pub mod plank;
 pub mod puff;
 pub mod reed;
@@ -106,6 +117,7 @@ mod test_support;
 pub mod thatch;
 pub mod truchet;
 pub mod twig;
+pub mod unlisted;
 pub mod wainscoting;
 pub mod weathering;
 pub mod window;

@@ -94,10 +94,20 @@ impl SandGenerator {
         let c = &self.config;
 
         let mut warp_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.warp_noise, width, height, &mut warp_grid);
+        sample_grid_into(
+            &self.warp_noise.held_by(width, height),
+            width,
+            height,
+            &mut warp_grid,
+        );
 
         let mut grain_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.grain_noise, width, height, &mut grain_grid);
+        sample_grid_into(
+            &self.grain_noise.held_by(width, height),
+            width,
+            height,
+            &mut grain_grid,
+        );
 
         let cell = SandCell {
             config: c,

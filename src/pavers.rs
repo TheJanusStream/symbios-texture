@@ -14,6 +14,7 @@ use crate::{
     generator::{TextureError, TextureGenerator, TextureMap, Workspace, validate_dimensions},
     hex_lattice::{HexLattice, SQRT3, cube_round},
     noise::{ToroidalNoise, normalize, sample_grid_into},
+    pieces::Pieces,
     surface::{SurfaceCell, SurfaceSample, generate_surface_weathered},
     weathering::WeatheringConfig,
 };
@@ -112,6 +113,8 @@ impl PaversGenerator {
 struct PaversCell<'a> {
     config: &'a PaversConfig,
     surf_grid: &'a [f64],
+    /// Sway of the joints and shades of the faces.
+    pieces: Pieces,
     bevel_r: f64,
     /// Half the grout gap, as a fraction of the cell pitch.
     grout_half: f64,
@@ -130,11 +133,12 @@ impl SurfaceCell for PaversCell<'_> {
         let idx = y as usize * self.width + x as usize;
         let raw_surf = normalize(self.surf_grid[idx]);
 
+        let (lu, lv) = self.pieces.lay(u, v);
         let (sdf_val, cell_id_u, cell_id_v) = match c.layout {
             PaversLayout::Square => {
-                square_cell(u, v, self.cols, self.rows, self.hx, self.hy, self.bevel_r)
+                square_cell(lu, lv, self.cols, self.rows, self.hx, self.hy, self.bevel_r)
             }
-            PaversLayout::Hexagonal => hex_cell(u, v, c.scale, self.grout_half, self.bevel_r),
+            PaversLayout::Hexagonal => hex_cell(lu, lv, c.scale, self.grout_half, self.bevel_r),
         };
 
         let (h_val, color) = if sdf_val < 0.0 {
@@ -150,6 +154,8 @@ impl SurfaceCell for PaversCell<'_> {
                 (c.color_stone[1] + jitter as f32 * 0.8).clamp(0.0, 1.0),
                 (c.color_stone[2] + jitter as f32 * 0.6).clamp(0.0, 1.0),
             ];
+            let face = self.pieces.face(u, v, (cell_id_u, cell_id_v));
+            let color = color.map(|k| (k * face).clamp(0.0, 1.0));
             (h_val, color)
         } else {
             // Grout joint.
@@ -178,22 +184,36 @@ impl PaversGenerator {
 
         // Surface micro-detail FBM.
         let mut surf_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.surf_noise, width, height, &mut surf_grid);
+        sample_grid_into(
+            &self.surf_noise.held_by(width, height),
+            width,
+            height,
+            &mut surf_grid,
+        );
 
         let grout_half = (c.grout_width * 0.5).clamp(0.0, 0.45);
         let bevel_r = (c.bevel * grout_half).max(0.0);
+        // At least one column, for the same reason as `brick`: a small
+        // enough `aspect_ratio` would round the count to zero and flatten
+        // every row into a single constant sample.
+        let cols = (c.scale * c.aspect_ratio).round().max(1.0);
+        let rows = c.scale.round();
         let cell = PaversCell {
             config: c,
             surf_grid: &surf_grid,
+            pieces: Pieces::new(
+                (cols, rows),
+                c.grout_width / cols.max(rows),
+                c.roughness,
+                width.min(height) as usize,
+                c.seed,
+            ),
             bevel_r,
             grout_half,
             hx: (0.5 - grout_half - bevel_r).max(0.0),
             hy: (0.5 - grout_half - bevel_r).max(0.0),
-            // At least one column, for the same reason as `brick`: a small
-            // enough `aspect_ratio` would round the count to zero and flatten
-            // every row into a single constant sample.
-            cols: (c.scale * c.aspect_ratio).round().max(1.0),
-            rows: c.scale.round(),
+            cols,
+            rows,
             width: width as usize,
         };
         let result = generate_surface_weathered(

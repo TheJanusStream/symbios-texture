@@ -278,7 +278,12 @@ impl ForestFloorGenerator {
         let c = &self.config;
 
         let mut humus = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.humus, width, height, &mut humus);
+        sample_grid_into(
+            &self.humus.held_by(width, height),
+            width,
+            height,
+            &mut humus,
+        );
 
         let cell = ForestFloorCell {
             config: c,

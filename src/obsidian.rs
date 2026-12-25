@@ -3,19 +3,19 @@
 //! Near-black and near-mirror, so almost all of its read comes from the
 //! banding frozen into the melt — long, smoothly-curving sheets that catch
 //! the light at glancing angles.  Built from the warped [`stripe`] field:
-//! straight bands bent by toroidal noise, which is exactly the shape a slow
-//! viscous flow leaves behind.
+//! straight bands folded by a slow noise that is itself bent by another, and
+//! fading in and out along their length, which is the shape a slow viscous
+//! flow leaves behind.
 //!
 //! A brushed-metal generator cannot stand in for this.  Brushing is
 //! high-frequency scratch detail with no large-scale structure; obsidian is
 //! the opposite — no fine detail at all, and everything happening at the
 //! scale of the whole surface.
 
-use noise::{Fbm, MultiFractal, Perlin};
-
 use crate::{
     generator::{TextureError, TextureGenerator, TextureMap, Workspace, validate_dimensions},
-    noise::{StripeParams, StripeProfile, ToroidalNoise, normalize, sample_grid_into, stripe},
+    lattice::fbm,
+    noise::{StripeParams, StripeProfile, stripe},
     surface::{SurfaceCell, SurfaceSample, generate_surface_weathered, lerp},
     weathering::WeatheringConfig,
 };
@@ -39,9 +39,8 @@ pub struct ObsidianConfig {
     /// How far the bands are bent from straight, in turns of phase.  This is
     /// what separates flow banding from a striped sheet.
     ///
-    /// Keep it well under half a turn: past that the bend exceeds half a band
-    /// period, the bands fold back through one another, and smooth flow turns
-    /// into a churn.
+    /// Keep it well under half a turn: past that the bands fold back through
+    /// one another, and smooth flow turns into a churn.
     pub band_warp: f64,
     /// Frequency of the noise doing the bending; low values give long lazy
     /// curves, high values a churned melt.
@@ -91,36 +90,48 @@ impl Default for ObsidianConfig {
 /// Drives [`TextureGenerator::generate`] using an [`ObsidianConfig`].
 pub struct ObsidianGenerator {
     config: ObsidianConfig,
-    warp: ToroidalNoise<Fbm<Perlin>>,
 }
 
 impl ObsidianGenerator {
     /// Create a new generator with the given configuration.
     pub fn new(config: ObsidianConfig) -> Self {
-        // Two octaves, not more: flow banding is a slow viscous fold, and
-        // the fine detail extra octaves add reads as grain on the glass
-        // rather than movement in it.
-        let fbm = Fbm::<Perlin>::new(config.seed.wrapping_add(4)).set_octaves(2);
-        let warp = ToroidalNoise::new(fbm, config.band_warp_scale.max(0.1));
-        Self { config, warp }
+        Self { config }
     }
 }
 
-/// Per-generation sampler: warp grid plus the band field.
+/// How many times the old bend a fold is.  A bend of a quarter turn over a
+/// tenth of the tile left stripes with a shiver in them; these are fewer and
+/// wider, so they can go much further before a band folds through the next.
+const FOLD: f64 = 2.4;
+
+/// Per-generation sampler: the band field and what folds it.
 struct ObsidianCell<'a> {
     config: &'a ObsidianConfig,
-    warp: &'a [f64],
     bands: StripeParams,
-    width: usize,
+    /// How far a fold carries a band, in turns of phase.
+    fold: f64,
+    /// Folds across the tile.
+    folds: f64,
+    texels: usize,
 }
 
 impl SurfaceCell for ObsidianCell<'_> {
-    fn sample(&self, x: u32, y: u32, u: f64, v: f64) -> SurfaceSample {
+    fn sample(&self, _x: u32, _y: u32, u: f64, v: f64) -> SurfaceSample {
         let c = self.config;
-        let warp = (normalize(self.warp[y as usize * self.width + x as usize]) - 0.5) * c.band_warp;
+        // Two octaves, not more: flow banding is a slow viscous fold, and
+        // finer noise reads as grain on the glass, not as movement in it.
+        let noise = |u: f64, v: f64, octaves: usize, key: u32| {
+            fbm(u, v, self.folds, octaves, c.seed ^ key, self.texels)
+        };
+        let bend = 0.3 / self.folds * noise(u, v, 1, 0x51);
+        let fold = noise(u + bend, v - bend, 2, 0x53);
 
-        let band = stripe(u, v, self.bands, warp);
-        let t = (band as f32 * c.band_contrast.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        let band = stripe(u, v, self.bands, self.fold * fold);
+        // A band is bright on one stretch and all but gone on another; as
+        // much is added as taken, so the mean stays.
+        let bright = (1.0 + 1.1 * noise(u - bend, v - bend, 1, 0x54)).clamp(0.1, 1.9);
+        let shown = f64::from(c.band_contrast.clamp(0.0, 1.0));
+        let t = (band * shown * bright).clamp(0.0, 1.0) as f32;
 
         let color = [
             lerp(c.color[0], c.color_sheen[0], t),
@@ -147,38 +158,28 @@ impl ObsidianGenerator {
         &self,
         width: u32,
         height: u32,
-        mut ws: Option<&mut Workspace>,
+        ws: Option<&mut Workspace>,
     ) -> Result<TextureMap, TextureError> {
         validate_dimensions(width, height)?;
         let c = &self.config;
 
-        let mut warp = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.warp, width, height, &mut warp);
-
         let cell = ObsidianCell {
             config: c,
-            warp: &warp,
             bands: StripeParams::new(
                 c.band_cycles_u.round() as i32,
                 c.band_cycles_v.round() as i32,
             )
             .with_profile(StripeProfile::Sine)
             .with_sharpness(c.band_sharpness),
-            width: width as usize,
+            // Few wide bands are carried less far, or they come out as clouds.
+            fold: FOLD
+                * 0.5
+                * c.band_warp
+                * (c.band_cycles_u.hypot(c.band_cycles_v) / 5.0).clamp(0.3, 1.0),
+            folds: (c.band_warp_scale.max(0.1) * std::f64::consts::TAU * 0.35).clamp(2.0, 64.0),
+            texels: width.min(height) as usize,
         };
-        let result = generate_surface_weathered(
-            width,
-            height,
-            c.normal_strength,
-            ws.as_deref_mut(),
-            &cell,
-            &c.weathering,
-        );
-
-        if let Some(ws) = ws {
-            ws.return_grid(warp);
-        }
-        result
+        generate_surface_weathered(width, height, c.normal_strength, ws, &cell, &c.weathering)
     }
 }
 

@@ -172,7 +172,7 @@ impl ChitinGenerator {
         let c = &self.config;
 
         let mut pits = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.pits, width, height, &mut pits);
+        sample_grid_into(&self.pits.held_by(width, height), width, height, &mut pits);
 
         let cell = ChitinCell {
             config: c,

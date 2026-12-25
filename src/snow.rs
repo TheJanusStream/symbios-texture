@@ -88,10 +88,20 @@ impl SnowGenerator {
         let c = &self.config;
 
         let mut drift_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.drift_noise, width, height, &mut drift_grid);
+        sample_grid_into(
+            &self.drift_noise.held_by(width, height),
+            width,
+            height,
+            &mut drift_grid,
+        );
 
         let mut sparkle_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.sparkle_noise, width, height, &mut sparkle_grid);
+        sample_grid_into(
+            &self.sparkle_noise.held_by(width, height),
+            width,
+            height,
+            &mut sparkle_grid,
+        );
 
         let cell = SnowCell {
             config: c,

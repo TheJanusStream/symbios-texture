@@ -157,10 +157,20 @@ impl FabricGenerator {
         let c = &self.config;
 
         let mut fuzz_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.fuzz_noise, width, height, &mut fuzz_grid);
+        sample_grid_into(
+            &self.fuzz_noise.held_by(width, height),
+            width,
+            height,
+            &mut fuzz_grid,
+        );
 
         let mut mottle_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.mottle_noise, width, height, &mut mottle_grid);
+        sample_grid_into(
+            &self.mottle_noise.held_by(width, height),
+            width,
+            height,
+            &mut mottle_grid,
+        );
 
         let cell = FabricCell {
             config: c,

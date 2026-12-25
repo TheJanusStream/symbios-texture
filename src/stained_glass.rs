@@ -18,6 +18,7 @@
 use noise::{Fbm, MultiFractal, NoiseFn, Perlin};
 
 use crate::math::cell_hash;
+use crate::noise::sites_around;
 use crate::{
     generator::{TextureError, TextureGenerator, TextureMap, Workspace, validate_dimensions},
     surface::{SurfaceCell, SurfaceOptions, SurfaceSample, generate_surface_with},
@@ -225,8 +226,9 @@ fn voronoi_f1_f2(u: f64, v: f64, n: i64, seed: u32) -> (f64, f64, i64, i64) {
     let mut bi = gi;
     let mut bj = gj;
 
-    for di in -2i64..=2 {
-        for dj in -2i64..=2 {
+    let reach = sites_around(n);
+    for di in reach.clone() {
+        for dj in reach.clone() {
             let ni = (gi + di).rem_euclid(n);
             let nj = (gj + dj).rem_euclid(n);
 

@@ -149,7 +149,7 @@ impl EnamelGenerator {
         let c = &self.config;
 
         let mut peel = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.peel, width, height, &mut peel);
+        sample_grid_into(&self.peel.held_by(width, height), width, height, &mut peel);
 
         let cell = EnamelCell {
             config: c,

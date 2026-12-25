@@ -298,7 +298,12 @@ impl LogWallGenerator {
         let log_count = c.log_count.round().max(1.0);
 
         let mut daub_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.daub_noise, width, height, &mut daub_grid);
+        sample_grid_into(
+            &self.daub_noise.held_by(width, height),
+            width,
+            height,
+            &mut daub_grid,
+        );
         let logs = self.logs(width as usize, log_count as usize);
         let cell = LogWallCell {
             config: c,

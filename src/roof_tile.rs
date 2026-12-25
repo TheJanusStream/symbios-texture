@@ -22,6 +22,7 @@ use crate::math::cell_hash;
 use crate::{
     generator::{TextureError, TextureGenerator, TextureMap, Workspace, validate_dimensions},
     noise::{ToroidalNoise, normalize, sample_grid_into},
+    pieces::Pieces,
     surface::{SurfaceCell, SurfaceSample, generate_surface_weathered, lerp},
     weathering::WeatheringConfig,
 };
@@ -121,6 +122,9 @@ impl RoofTileGenerator {
 /// fraction of the course.
 const SHADOW_FRAC: f64 = 0.18;
 
+/// How far from factory-made the tiles are, for [`Pieces`].
+const FIRED: f64 = 0.45;
+
 /// Half the width of a barrel tile's cap, as a fraction of a column.
 const CAP_HALF_WIDTH: f64 = 0.18;
 
@@ -164,6 +168,9 @@ struct RoofTileCell<'a> {
     config: &'a RoofTileConfig,
     grain_grid: &'a [f64],
     moss_grid: &'a [f64],
+    /// Shades of the tiles' faces.  Their edges stay straight: they come out
+    /// of a mould, and a butt that sways by a texel looks torn.
+    pieces: Pieces,
     columns: f64,
     courses: f64,
     width: usize,
@@ -214,7 +221,8 @@ impl SurfaceCell for RoofTileCell<'_> {
         // Fired-clay mottling, and the pans a shade darker than the crowns:
         // the grime of the channels water runs down, which also lets the
         // curve read under flat light.
-        let mottle = (0.92 + 0.16 * grain as f32) * (0.8 + 0.25 * profile as f32);
+        let face = self.pieces.face(u, v, (column, course));
+        let mottle = face * (0.92 + 0.16 * grain as f32) * (0.8 + 0.25 * profile as f32);
         let moss_green = [0.10f32, 0.20, 0.06];
         let mut color = [0.0f32; 3];
         for (i, slot) in color.iter_mut().enumerate() {
@@ -245,15 +253,32 @@ impl RoofTileGenerator {
         let c = &self.config;
 
         let mut grain_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.grain_noise, width, height, &mut grain_grid);
+        sample_grid_into(
+            &self.grain_noise.held_by(width, height),
+            width,
+            height,
+            &mut grain_grid,
+        );
         let mut moss_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.moss_noise, width, height, &mut moss_grid);
+        sample_grid_into(
+            &self.moss_noise.held_by(width, height),
+            width,
+            height,
+            &mut moss_grid,
+        );
 
         let (columns, courses) = layout(c);
         let cell = RoofTileCell {
             config: c,
             grain_grid: &grain_grid,
             moss_grid: &moss_grid,
+            pieces: Pieces::new(
+                (columns, courses),
+                0.0,
+                FIRED,
+                width.min(height) as usize,
+                c.seed,
+            ),
             columns,
             courses,
             width: width as usize,

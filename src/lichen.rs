@@ -14,7 +14,7 @@ use noise::{Fbm, MultiFractal, Perlin};
 
 use crate::{
     generator::{TextureError, TextureGenerator, TextureMap, Workspace, validate_dimensions},
-    noise::{ToroidalNoise, normalize},
+    noise::{Held, ToroidalNoise, normalize},
     surface::{SurfaceCell, SurfaceSample, generate_surface, lerp},
 };
 
@@ -119,9 +119,9 @@ impl LichenGenerator {
         validate_dimensions(width, height)?;
         let cell = LichenCell {
             config: &self.config,
-            patch: &self.patch,
-            species: &self.species,
-            grain: &self.grain,
+            patch: self.patch.held_by(width, height),
+            species: self.species.held_by(width, height),
+            grain: self.grain.held_by(width, height),
         };
         generate_surface(width, height, self.config.normal_strength, ws, &cell)
     }
@@ -141,9 +141,9 @@ fn expand(v: f64, k: f64) -> f64 {
 /// Per-pixel sampler over the patch / species / grain layers.
 struct LichenCell<'a> {
     config: &'a LichenConfig,
-    patch: &'a ToroidalNoise<Fbm<Perlin>>,
-    species: &'a ToroidalNoise<Fbm<Perlin>>,
-    grain: &'a ToroidalNoise<Fbm<Perlin>>,
+    patch: ToroidalNoise<Held>,
+    species: ToroidalNoise<Held>,
+    grain: ToroidalNoise<Held>,
 }
 
 impl SurfaceCell for LichenCell<'_> {

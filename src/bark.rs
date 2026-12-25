@@ -1,31 +1,19 @@
-//! Bark texture generator using domain-warped FBM noise.
+//! Bark texture generator.
 //!
-//! The algorithm:
-//!  1. Precompute toroidal sin/cos lookup tables (one entry per column, one per row).
-//!  2. For each pixel, sample two FBM warp layers inline to produce offsets (du, dv).
-//!  3. Sample the precomputed base FBM grid via bilinear interpolation at the warped UV coordinates for the final value.
-//!  4. Derive colour, roughness and a height field from the result.
-//!
-//! The warp layers are computed inline (no intermediate grids).  The base FBM
-//! layer is precomputed into a W×H grid (~536 MB at 8 K) once, then sampled
-//! via bilinear interpolation at the warped coordinates.  This trades one
-//! allocation for the elimination of O(W×H) `sin`/`cos` calls that would
-//! otherwise occur when evaluating the toroidal base noise at arbitrary warped
-//! positions.
+//! Long plates standing up between furrows.  A furrow is the line where a
+//! noise drawn out along the trunk crosses zero, so furrows run up it, part
+//! and meet again, and the plates between them come out as the long lozenges
+//! of an oak or an ash.  Short cracks cut the plates across, and fibre runs
+//! through all of it.
 
 use std::f64::consts::TAU;
 
-use noise::core::worley::ReturnType;
-use noise::{Fbm, MultiFractal, NoiseFn, Perlin, Worley};
-use rayon::prelude::*;
-
 use crate::{
-    generator::{
-        TextureError, TextureGenerator, TextureMap, Workspace, linear_to_srgb, validate_dimensions,
-    },
-    noise::{ToroidalNoise, bilinear_sample_torus, normalize, sample_grid_into},
-    normal::{BoundaryMode, height_to_normal},
-    surface::lerp,
+    drawing::{Drawing, Texel, between, mean_between},
+    generator::{TextureError, TextureGenerator, TextureMap, Workspace, validate_dimensions},
+    lattice::{fbm, perlin},
+    math::{cell_hash, smoothstep},
+    surface::generate_surface,
 };
 
 /// Serde default for [`BarkConfig::warp_octaves`] — keeps configs saved
@@ -96,194 +84,106 @@ impl Default for BarkConfig {
 /// Drives [`TextureGenerator::generate`] using a [`BarkConfig`].  Construct
 /// via [`BarkGenerator::new`] and call `generate` directly, or spawn a
 /// `PendingTexture::bark` task for non-blocking generation.
-///
-/// Noise objects are built in the constructor so that calling `generate`
-/// multiple times (e.g. producing size variants of the same material)
-/// does not repeat the initialisation cost.  Worley noise is still
-/// constructed in `generate_inner()` because `Worley` is `!Send`.
 pub struct BarkGenerator {
     config: BarkConfig,
-    warp_u_noise: ToroidalNoise<Fbm<Perlin>>,
-    warp_v_noise: ToroidalNoise<Fbm<Perlin>>,
-    base_noise: ToroidalNoise<Fbm<Perlin>>,
 }
+
+/// How much steeper these heights are taken than the ones of 0.8.1 were, for
+/// the same `normal_strength`.
+const RELIEF: f32 = 1.1;
 
 impl BarkGenerator {
     /// Create a new generator with the given configuration.
-    ///
-    /// Builds the noise objects up front so that repeated
-    /// calls to [`generate`](TextureGenerator::generate) skip initialisation.
     pub fn new(config: BarkConfig) -> Self {
-        let fbm_warp_u: Fbm<Perlin> = Fbm::new(config.seed).set_octaves(config.warp_octaves);
-        let fbm_warp_v: Fbm<Perlin> =
-            Fbm::new(config.seed.wrapping_add(100)).set_octaves(config.warp_octaves);
-        let fbm_base: Fbm<Perlin> =
-            Fbm::new(config.seed.wrapping_add(200)).set_octaves(config.octaves);
-        let warp_u_noise = ToroidalNoise::new(fbm_warp_u, config.scale);
-        let warp_v_noise = ToroidalNoise::new(fbm_warp_v, config.scale);
-        let base_noise = ToroidalNoise::new(fbm_base, config.scale);
-        Self {
-            config,
-            warp_u_noise,
-            warp_v_noise,
-            base_noise,
-        }
+        Self { config }
     }
-}
 
-impl BarkGenerator {
-    /// Core generation logic.  When `ws` is `Some`, borrows the base grid
-    /// buffer from the workspace to avoid a fresh 128 MB allocation at 4K.
-    /// Reuses workspace buffers across calls so that generating multiple
-    /// size variants does not allocate new backing storage each time.
+    /// The old colour followed a plain noise and nothing of the furrows.
+    fn mean(&self) -> [f64; 3] {
+        mean_between(self.config.color_dark, self.config.color_light, 0.5)
+    }
+
+    fn draw(&self, width: u32, height: u32) -> Drawing {
+        let c = &self.config;
+        let s = c.seed;
+        let texels = width.min(height) as usize;
+        // The plates' counts round the trunk and along it, as the old cell
+        // noise had them.  A plate wants five texels to have a furrow beside
+        // it.
+        let across = (TAU * c.scale * c.furrow_scale_u * 0.9)
+            .min(texels as f64 / 5.0)
+            .max(4.0);
+        let along = (TAU * c.scale * c.furrow_scale_v * 0.5).clamp(2.0, across);
+        let (nx, ny) = (across.round() as i64, along.round() as i64);
+        let furrowed = c.furrow_multiplier.clamp(0.0, 1.0);
+        // A low shape made broad plates with narrow cracks, a high one
+        // rounded ridges.
+        let wide = 0.10 + 0.17 * c.furrow_shape.clamp(0.1, 4.0).sqrt();
+        let (sway, slip) = (c.warp_u * 2.2 / across, c.warp_v * 0.5 / along);
+        let warp_octaves = c.warp_octaves.clamp(1, 6);
+        let step = 0.12 / across;
+        let mottle = (TAU * c.scale).max(6.0);
+
+        Drawing::new(width, height, |x, y, u, v| {
+            let wu = u + sway * fbm(u, v, along * 2.0, warp_octaves, s, texels);
+            // Every strip of the trunk is pushed up or down by its own share, or
+            // all furrows would end in the same few rows of the lattice.
+            let wv = v
+                + slip * fbm(u, v, along * 2.0, warp_octaves, s ^ 0x41, texels)
+                + 1.3 / along * perlin(u, v, nx, 1, s ^ 0x49);
+            let line = perlin(wu, wv, nx, ny, s ^ 0x42);
+            // Where the noise lies flat near zero it would make a blot, not a
+            // furrow, so the flat places are lifted out of it.
+            let beside = perlin(wu + step, wv, nx, ny, s ^ 0x42);
+            let flat = (1.0 - (beside - line).abs() * 14.0).max(0.0);
+            let first = line.abs() + 0.3 * wide * flat;
+            let second = perlin(wu, wv, nx * 2 + 1, ny * 2 + 1, s ^ 0x43).abs();
+            let deep = smoothstep(0.0, wide, first);
+            let shallow = smoothstep(0.0, wide * 0.8, second);
+            let plate = deep * (0.62 + 0.38 * shallow);
+            // Cracks across a plate, on some stretches only.
+            let cross = 1.0 - smoothstep(0.0, 0.10, perlin(wu, wv, nx, ny * 6 + 1, s ^ 0x44).abs());
+            let cross = cross * smoothstep(0.1, 0.6, perlin(u, v, nx / 2 + 1, ny + 1, s ^ 0x45));
+
+            let mottled = fbm(u, v, mottle, c.octaves.clamp(1, 6), s ^ 0x46, texels);
+            let fibre = perlin(wu, wv, (nx * 4).min(texels as i64 / 3), ny * 3, s ^ 0x47);
+            let speck = cell_hash(i64::from(x), i64::from(y), s ^ 0x48) - 0.5;
+
+            let cut = plate - 0.35 * cross * deep;
+            let tone = 0.5
+                + furrowed * 0.62 * (cut - 0.62)
+                + (0.30 - 0.12 * furrowed) * mottled
+                + 0.11 * fibre
+                + 0.10 * speck;
+            Texel {
+                height: (furrowed * 0.62 * cut
+                    + (0.16 + 0.10 * (1.0 - furrowed)) * 0.5 * mottled
+                    + 0.045 * fibre
+                    + 0.015 * speck) as f32,
+                color: between(c.color_dark, c.color_light, tone.clamp(0.0, 1.1)),
+                roughness: (0.95 - 0.30 * tone).clamp(0.55, 1.0) as f32,
+                occlusion: (1.0 - 0.55 * furrowed * (1.0 - deep)).clamp(0.3, 1.0) as f32,
+            }
+        })
+    }
+
     fn generate_inner(
         &self,
         width: u32,
         height: u32,
-        mut ws: Option<&mut Workspace>,
+        ws: Option<&mut Workspace>,
     ) -> Result<TextureMap, TextureError> {
         validate_dimensions(width, height)?;
-        let c = &self.config;
-
-        let w = width as usize;
-        let h = height as usize;
-        let n = w * h;
-
-        // Precompute toroidal coordinates (W + H entries instead of W × H).
-        let freq = c.scale;
-        let col_cos: Vec<f64> = (0..w)
-            .map(|x| (TAU * x as f64 / w as f64).cos() * freq)
-            .collect();
-        let col_sin: Vec<f64> = (0..w)
-            .map(|x| (TAU * x as f64 / w as f64).sin() * freq)
-            .collect();
-        let row_cos: Vec<f64> = (0..h)
-            .map(|y| (TAU * y as f64 / h as f64).cos() * freq)
-            .collect();
-        let row_sin: Vec<f64> = (0..h)
-            .map(|y| (TAU * y as f64 / h as f64).sin() * freq)
-            .collect();
-
-        // Anisotropic torus tables for the Worley furrow layer.
-        let f_freq_u = c.scale * c.furrow_scale_u;
-        let f_freq_v = c.scale * c.furrow_scale_v;
-        let f_col_cos: Vec<f64> = (0..w)
-            .map(|x| (TAU * x as f64 / w as f64).cos() * f_freq_u)
-            .collect();
-        let f_col_sin: Vec<f64> = (0..w)
-            .map(|x| (TAU * x as f64 / w as f64).sin() * f_freq_u)
-            .collect();
-        let f_row_cos: Vec<f64> = (0..h)
-            .map(|y| (TAU * y as f64 / h as f64).cos() * f_freq_v)
-            .collect();
-        let f_row_sin: Vec<f64> = (0..h)
-            .map(|y| (TAU * y as f64 / h as f64).sin() * f_freq_v)
-            .collect();
-
-        // Precompute the base noise on a regular grid using the torus LUTs.
-        let mut base_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.base_noise, width, height, &mut base_grid);
-
-        let mut heights = vec![0.0f64; n];
-        let mut albedo = vec![0u8; n * 4];
-        let mut roughness = vec![0u8; n * 4];
-
-        heights
-            .par_chunks_mut(w)
-            .zip(albedo.par_chunks_mut(w * 4))
-            .zip(roughness.par_chunks_mut(w * 4))
-            .enumerate()
-            .for_each(|(y, ((height_row, albedo_row), orm_row))| {
-                // Worley noise for the rhytidome plates.  `noise::Worley`
-                // holds an `Rc` and is `!Sync`, so each row constructs its
-                // own instance — deterministic from the seed and only a few
-                // microseconds each, which vanishes against the per-row FBM
-                // cost.
-                let worley =
-                    Worley::new(c.seed.wrapping_add(300)).set_return_type(ReturnType::Distance);
-
-                let nz = row_cos[y];
-                let nw = row_sin[y];
-                let v = y as f64 / h as f64;
-
-                let f_nz = f_row_cos[y];
-                let f_nw = f_row_sin[y];
-
-                for (x, height_slot) in height_row.iter_mut().enumerate() {
-                    let nx = col_cos[x];
-                    let ny = col_sin[x];
-                    let u = x as f64 / w as f64;
-
-                    // Compute warp offsets using precomputed torus coordinates.
-                    let du = self.warp_u_noise.get_precomputed(nx, ny, nz, nw) * c.warp_u;
-                    let dv = self.warp_v_noise.get_precomputed(nx, ny, nz, nw) * c.warp_v;
-
-                    // Sample the precomputed base grid at the warped UV coordinates.
-                    // Bilinear interpolation wraps toroidally — no trig per pixel.
-                    let raw = bilinear_sample_torus(&base_grid, w, h, u + du, v + dv);
-                    let t = normalize(raw); // [0, 1]
-
-                    // --- Worley rhytidome plates ---
-                    // Sample anisotropic Worley on a 4D torus: U-axis uses high
-                    // frequency (narrow plates), V-axis uses low frequency (tall plates).
-                    let f_nx = f_col_cos[x];
-                    let f_ny = f_col_sin[x];
-                    let furrow_raw = worley.get([f_nx, f_ny, f_nz, f_nw]);
-                    // Invert: boundaries (furrow_raw ≈ 1) → 0 (deep crack);
-                    //         centres  (furrow_raw ≈ -1) → 1 (raised plate).
-                    let furrow_norm = (0.5 - furrow_raw * 0.5).clamp(0.0, 1.0);
-                    // powf < 1 widens the plateau and keeps cracks narrow and sharp.
-                    let plate_height = furrow_norm.powf(c.furrow_shape);
-
-                    // Blend fibrous FBM micro-detail with macro rhytidome plates.
-                    let t_final =
-                        t * (1.0 - c.furrow_multiplier) + plate_height * c.furrow_multiplier;
-
-                    *height_slot = t_final;
-
-                    // Colour: lerp between dark and light by height value.
-                    let r = lerp(c.color_dark[0], c.color_light[0], t as f32);
-                    let g = lerp(c.color_dark[1], c.color_light[1], t as f32);
-                    let b = lerp(c.color_dark[2], c.color_light[2], t as f32);
-
-                    let ai = x * 4;
-                    albedo_row[ai] = linear_to_srgb(r);
-                    albedo_row[ai + 1] = linear_to_srgb(g);
-                    albedo_row[ai + 2] = linear_to_srgb(b);
-                    albedo_row[ai + 3] = 255;
-
-                    // Roughness: grooves (dark, low t) are rougher.
-                    // Packed as ORM: R=Occlusion(1.0), G=Roughness, B=Metallic(0.0).
-                    let rough = 0.6 + (1.0 - t as f32) * 0.35;
-                    orm_row[ai] = 255; // Occlusion = 1.0 (no shadowing)
-                    orm_row[ai + 1] = (rough * 255.0).round() as u8;
-                    orm_row[ai + 2] = 0; // Metallic = 0.0
-                    orm_row[ai + 3] = 255;
-                }
-            });
-
-        // Return grid buffer to the workspace for reuse.
-        if let Some(ws) = ws {
-            ws.return_grid(base_grid);
-        }
-
-        let normal = height_to_normal(
-            &heights,
+        let mut drawing = self.draw(width, height);
+        drawing.even_out(0.12, 0.7);
+        drawing.hold_mean(self.mean());
+        generate_surface(
             width,
             height,
-            c.normal_strength,
-            BoundaryMode::Wrap,
-        );
-
-        Ok(TextureMap {
-            albedo,
-            normal,
-            roughness,
-            width,
-            height,
-            mip_level_count: 1,
-            emissive: None,
-        })
+            self.config.normal_strength * RELIEF,
+            ws,
+            &drawing,
+        )
     }
 }
 

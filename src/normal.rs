@@ -3,11 +3,14 @@
 //! Uses central differences (Sobel-like) to estimate the surface gradient at
 //! each texel, then encodes the result as RGBA8 with:
 //!   R = X  (tangent)
-//!   G = Y  (bitangent, points up / toward –V in Bevy's OpenGL convention)
+//!   G = Y  (bitangent, along +V, down the picture: the DirectX convention)
 //!   B = Z  (surface normal, always points outward)
 //!   A = 255
 //!
-//! The encoding follows Bevy's convention: values are remapped from [-1,1]
+//! A renderer whose bitangent runs up the picture has to negate green, as
+//! Bevy's does (`StandardMaterial::flip_normal_map_y`).
+//!
+//! Values are remapped from [-1,1]
 //! to \[0, 255\] via `((n + 1.0) * 0.5 * 255.0) as u8`.
 
 use rayon::prelude::*;
@@ -91,12 +94,15 @@ pub fn height_to_normal(
             let dx = (right - left) * s * w as f64 / x_dist;
             let dy = (below - above) * s * h as f64 / y_dist;
 
-            // Normal = normalize(-dx, -dy, 1) in Bevy / OpenGL tangent space.
+            // Normal = normalize(-dx, -dy, 1), with X along +U and Y along +V, down
+            // the picture: the DirectX convention.
             //
             // X: negate because a rightward slope tilts the normal leftward.
-            // Y: negate because Bevy's bitangent points toward +V (down in image),
-            //    so a positive dH/dV (below > above) requires a negative Y
-            //    component to tilt the normal toward the top of the texture (-V).
+            // Y: negate because a positive dH/dV (below > above) tilts the normal
+            //    toward the top of the texture (-V).
+            //
+            // A renderer whose bitangent runs up the picture has to negate green,
+            // as Bevy's does (`StandardMaterial::flip_normal_map_y`).
             let len = (dx * dx + dy * dy + 1.0).sqrt();
             let nx = -dx / len;
             let ny = -dy / len;

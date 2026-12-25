@@ -335,11 +335,26 @@ impl DryStoneGenerator {
         let c = &self.config;
 
         let mut outline_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.outline_noise, width, height, &mut outline_grid);
+        sample_grid_into(
+            &self.outline_noise.held_by(width, height),
+            width,
+            height,
+            &mut outline_grid,
+        );
         let mut face_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.face_noise, width, height, &mut face_grid);
+        sample_grid_into(
+            &self.face_noise.held_by(width, height),
+            width,
+            height,
+            &mut face_grid,
+        );
         let mut lichen_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.lichen_noise, width, height, &mut lichen_grid);
+        sample_grid_into(
+            &self.lichen_noise.held_by(width, height),
+            width,
+            height,
+            &mut lichen_grid,
+        );
 
         let courses = courses(c);
         let row_course = row_courses(&courses, height);

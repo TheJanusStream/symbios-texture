@@ -16,6 +16,7 @@ use crate::math::cell_hash;
 use crate::{
     generator::{TextureError, TextureGenerator, TextureMap, Workspace, validate_dimensions},
     noise::{ToroidalNoise, normalize, sample_grid_into},
+    pieces::Pieces,
     surface::{SurfaceCell, SurfaceSample, generate_surface_weathered},
     weathering::WeatheringConfig,
 };
@@ -126,11 +127,21 @@ impl AshlarGenerator {
 
         // Toroidal FBM for stone-face micro-detail and chisel approximation.
         let mut rough_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.rough_noise, width, height, &mut rough_grid);
+        sample_grid_into(
+            &self.rough_noise.held_by(width, height),
+            width,
+            height,
+            &mut rough_grid,
+        );
 
         // Second FBM at higher frequency for fine chisel/crack detail.
         let mut chisel_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.chisel_noise, width, height, &mut chisel_grid);
+        sample_grid_into(
+            &self.chisel_noise.held_by(width, height),
+            width,
+            height,
+            &mut chisel_grid,
+        );
 
         // ── Pre-compute row structure ─────────────────────────────────────────
         // Row heights: each varies based on a hash of the row index, then
@@ -200,6 +211,13 @@ impl AshlarGenerator {
             config: c,
             rough_grid: &rough_grid,
             chisel_grid: &chisel_grid,
+            pieces: Pieces::new(
+                (cols_base as f64, rows as f64),
+                2.0 * mortar_gap_uv,
+                c.roughness,
+                width.min(height) as usize,
+                c.seed,
+            ),
             rows,
             row_cum,
             row_ncols,
@@ -246,6 +264,8 @@ struct AshlarCell<'a> {
     config: &'a AshlarConfig,
     rough_grid: &'a [f64],
     chisel_grid: &'a [f64],
+    /// Sway of the joints and shades of the faces.
+    pieces: Pieces,
     rows: usize,
     /// Cumulative row boundaries: `[0.0, h0, h0+h1, …, 1.0]`.
     row_cum: Vec<f64>,
@@ -262,15 +282,16 @@ impl SurfaceCell for AshlarCell<'_> {
     fn sample(&self, x: u32, y: u32, u: f64, v: f64) -> SurfaceSample {
         let c = self.config;
 
+        let (lu, lv) = self.pieces.lay(u, v);
         // Find which row this pixel belongs to.
         let row = {
-            let idx = self.row_cum.partition_point(|&b| b <= v).saturating_sub(1);
+            let idx = self.row_cum.partition_point(|&b| b <= lv).saturating_sub(1);
             idx.min(self.rows - 1)
         };
         let row_lo = self.row_cum[row];
         let row_hi = self.row_cum[row + 1];
         // Local V within this row in [0, 1].
-        let v_local = ((v - row_lo) / (row_hi - row_lo)).clamp(0.0, 1.0);
+        let v_local = ((lv - row_lo) / (row_hi - row_lo)).clamp(0.0, 1.0);
         // Cell-centred V coordinate in [-0.5, 0.5].
         let cy_cell = v_local - 0.5;
         // Half-extent of the stone in V (row height in UV units).
@@ -280,13 +301,13 @@ impl SurfaceCell for AshlarCell<'_> {
         let cum = &self.col_cums[row];
         let ncols = self.row_ncols[row];
         let col = {
-            let idx = cum.partition_point(|&b| b < u).saturating_sub(1);
+            let idx = cum.partition_point(|&b| b < lu).saturating_sub(1);
             idx.min(ncols - 1)
         };
         let col_lo = cum[col];
         let col_hi = cum[col + 1];
         // Local U within this block in [0, 1].
-        let u_local = ((u - col_lo) / (col_hi - col_lo)).clamp(0.0, 1.0);
+        let u_local = ((lu - col_lo) / (col_hi - col_lo)).clamp(0.0, 1.0);
         // Cell-centred U coordinate in [-0.5, 0.5].
         let cx_cell = u_local - 0.5;
         // Half-extent of the stone in U (column width in UV units).
@@ -341,6 +362,8 @@ impl SurfaceCell for AshlarCell<'_> {
                 (c.color_stone[1] + jitter as f32 * 0.8 - chisel_darken).clamp(0.0, 1.0),
                 (c.color_stone[2] + jitter as f32 * 0.6 - chisel_darken).clamp(0.0, 1.0),
             ];
+            let face = self.pieces.face(u, v, (row as i64, col as i64));
+            let color = color.map(|k| (k * face).clamp(0.0, 1.0));
             (h_val, color)
         } else {
             // ── Mortar joint ──────────────────────────────────────────

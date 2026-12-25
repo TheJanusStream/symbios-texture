@@ -291,7 +291,12 @@ impl MetalGenerator {
 
         // Rust patches — separate seed, low frequency for large blotches.
         let mut rust_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.rust_noise, width, height, &mut rust_grid);
+        sample_grid_into(
+            &self.rust_noise.held_by(width, height),
+            width,
+            height,
+            &mut rust_grid,
+        );
 
         let cell = MetalCell {
             config: &self.config,

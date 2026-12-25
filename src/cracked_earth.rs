@@ -169,7 +169,12 @@ impl CrackedEarthGenerator {
         let c = &self.config;
 
         let mut grain = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.grain, width, height, &mut grain);
+        sample_grid_into(
+            &self.grain.held_by(width, height),
+            width,
+            height,
+            &mut grain,
+        );
 
         let cell = CrackedEarthCell {
             config: c,

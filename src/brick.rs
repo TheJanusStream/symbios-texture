@@ -5,7 +5,9 @@
 //! 2. Offset each row by `row_id × row_offset` to create bonding patterns.
 //! 3. Compute a rounded-box SDF in cell-local space to separate brick from mortar.
 //! 4. Hash each cell's integer ID to derive a per-brick colour variance.
-//! 5. Blend toroidal surface-roughness FBM into the height field for micro-detail.
+//! 5. Let the joints sway and the faces cloud over (`Pieces`), as far as
+//!    `roughness` says.
+//! 6. Blend toroidal surface-roughness FBM into the height field for micro-detail.
 
 use noise::{Fbm, MultiFractal, Perlin};
 
@@ -13,6 +15,7 @@ use crate::math::cell_hash;
 use crate::{
     generator::{TextureError, TextureGenerator, TextureMap, Workspace, validate_dimensions},
     noise::{ToroidalNoise, normalize, sample_grid_into},
+    pieces::Pieces,
     surface::{SurfaceCell, SurfaceSample, generate_surface_weathered},
     weathering::WeatheringConfig,
 };
@@ -132,6 +135,8 @@ impl BrickGenerator {
 struct BrickCell<'a> {
     config: &'a BrickConfig,
     rough_grid: &'a [f64],
+    /// Sway of the joints and shades of the faces.
+    pieces: Pieces,
     /// Bevel radius in cell-fraction space.
     bevel_r: f64,
     /// Inner half-extents for the rounded-box SDF.
@@ -147,11 +152,12 @@ impl SurfaceCell for BrickCell<'_> {
     fn sample(&self, x: u32, y: u32, u: f64, v: f64) -> SurfaceSample {
         let c = self.config;
 
-        let v_scaled = v * self.scale;
+        let (lu, lv) = self.pieces.lay(u, v);
+        let v_scaled = lv * self.scale;
         let row_id = v_scaled.floor();
         let v_frac = v_scaled.fract();
 
-        let u_shifted = u * self.cols + row_id * c.row_offset;
+        let u_shifted = lu * self.cols + row_id * c.row_offset;
         // The bond shift pushes the column index out of `[0, cols)`: at `u = 0`
         // the index is `floor(row_id × row_offset)` and at `u → 1` it is that
         // plus `cols`.  A brick straddling the U seam therefore has two indices
@@ -195,6 +201,8 @@ impl SurfaceCell for BrickCell<'_> {
                 (c.color_brick[1] + jitter as f32 * 0.7).clamp(0.0, 1.0),
                 (c.color_brick[2] + jitter as f32 * 0.5).clamp(0.0, 1.0),
             ];
+            let face = self.pieces.face(u, v, (brick_id_u, brick_id_v));
+            let color = color.map(|k| (k * face).clamp(0.0, 1.0));
             (h_val, color)
         } else {
             // Mortar gap: subtle texture.
@@ -224,23 +232,36 @@ impl BrickGenerator {
 
         // Toroidal surface-roughness FBM for pitting detail.
         let mut rough_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.rough_noise, width, height, &mut rough_grid);
+        sample_grid_into(
+            &self.rough_noise.held_by(width, height),
+            width,
+            height,
+            &mut rough_grid,
+        );
 
         // Bevel radius in cell-fraction space.
         let bevel_r = (c.bevel * c.mortar_size * 0.5).max(0.0);
         // Both row count and column count must be integers for the grid to tile.
         let scale = c.scale.round();
+        // At least one column: an `aspect_ratio` small enough that
+        // `scale × aspect_ratio` rounds to zero would otherwise flatten
+        // every row into a single constant sample.
+        let cols = (scale * c.aspect_ratio).round().max(1.0);
         let cell = BrickCell {
             config: c,
             rough_grid: &rough_grid,
+            pieces: Pieces::new(
+                (cols, scale),
+                2.0 * c.mortar_size / cols.max(scale),
+                c.roughness,
+                width.min(height) as usize,
+                c.seed,
+            ),
             bevel_r,
             hx: (0.5 - c.mortar_size - bevel_r).max(0.0),
             hy: (0.5 - c.mortar_size - bevel_r).max(0.0),
             scale,
-            // At least one column: an `aspect_ratio` small enough that
-            // `scale × aspect_ratio` rounds to zero would otherwise flatten
-            // every row into a single constant sample.
-            cols: (scale * c.aspect_ratio).round().max(1.0),
+            cols,
             width: width as usize,
         };
         let result = generate_surface_weathered(

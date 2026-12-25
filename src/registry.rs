@@ -33,7 +33,26 @@
 //! and its record sanitiser. Four hand-synced copies of the same field list
 //! used to disagree; a range is now authored once.
 //!
+//! # The unlisted kinds
+//!
+//! An application may write the names of the first table into what it saves:
+//! Overlands has one record type to a row.  A build that does not know such a
+//! name cannot write that record again, so with every new row the owner of a
+//! world who opens it in an older build could no longer save it.
+//!
+//! Kinds that are new since 0.8.2 therefore stand in a table of their own,
+//! [`for_each_unlisted_generator!`](crate::for_each_unlisted_generator), with
+//! [`for_each_unlisted_texture_field!`](crate::for_each_unlisted_texture_field)
+//! beside it.  Rows and consumers are the same; what reads only the first two
+//! tables does not see them.  [`Unlisted`](crate::unlisted::Unlisted) is the
+//! enum over them, and it is `non_exhaustive`: an application reaches a new
+//! kind through one value whose text it saves in a form that an older build
+//! hands on unread.
+//!
 //! # Adding a generator
+//!
+//! Into which pair of tables?  The unlisted one, unless every application
+//! that saves the listed names can do without its older builds.
 //!
 //! 1. Write the module: config struct (serde + `Default`) and a
 //!    `TextureGenerator` impl, with tests.
@@ -113,6 +132,20 @@ macro_rules! for_each_generator {
             (LogWall, log_wall, $crate::log_wall::LogWallConfig, $crate::log_wall::LogWallGenerator, Surface),
             (DryStone, dry_stone, $crate::dry_stone::DryStoneConfig, $crate::dry_stone::DryStoneGenerator, Surface),
             (Fur, fur, $crate::fur::FurConfig, $crate::fur::FurGenerator, Surface),
+        }
+    };
+}
+
+/// Invoke `$callback!` with the table of the unlisted kinds: rows as in
+/// [`for_each_generator!`](crate::for_each_generator), kept apart for the
+/// reason the module docs give.
+#[macro_export]
+macro_rules! for_each_unlisted_generator {
+    ($callback:ident) => {
+        $callback! {
+            (Foliage, foliage, $crate::foliage::FoliageConfig, $crate::foliage::FoliageGenerator, Surface),
+            (Panel, panel, $crate::panel::PanelConfig, $crate::panel::PanelGenerator, Surface),
+            (Facade, facade, $crate::facade::FacadeConfig, $crate::facade::FacadeGenerator, Surface),
         }
     };
 }
@@ -1084,6 +1117,75 @@ macro_rules! for_each_texture_field {
     };
 }
 
+/// Invoke `$callback!` with every field of the unlisted kinds: rows as in
+/// [`for_each_texture_field!`](crate::for_each_texture_field).
+#[macro_export]
+macro_rules! for_each_unlisted_texture_field {
+    ($callback:ident) => {
+        $callback! {
+        $crate::foliage::FoliageConfig, "Foliage Config", foliage_config_editor {
+            seed(seed, "Seed"),
+            f64(leaves, "Leaves Across", 3.0, 64.0, 3.0),
+            f64(leaf_width, "Leaf Width", 0.1, 1.2, 0.08) explore(0.2, 0.9),
+            usize(fingers, "Fingers", 1, 9),
+            f64(hang, "Hang", 0.0, 1.0, 0.1),
+            f64(cover, "Cover", 0.0, 1.0, 0.1) explore(0.5, 1.0),
+            color3(color_deep, "Shade Color", 0.03),
+            color3(color_leaf, "Leaf Color", 0.07),
+            color3(color_accent, "Accent Color", 0.07),
+            f64(accent, "Accent Share", 0.0, 1.0, 0.1),
+            f32(normal_strength, "Normal Strength", 0.0, 8.0, 0.5) explore(0.5, 6.0),
+        },
+        $crate::panel::PanelConfig, "Panel Config", panel_config_editor {
+            seed(seed, "Seed"),
+            enum_pick(style, "Style", [
+                ($crate::panel::PanelStyle::Enamel, "Enamel"),
+                ($crate::panel::PanelStyle::Hull, "Hull"),
+                ($crate::panel::PanelStyle::Container, "Container"),
+                ($crate::panel::PanelStyle::Tech, "Tech")
+            ]),
+            usize(across, "Sheets Across", 1, 12),
+            usize(down, "Sheets Down", 1, 12),
+            f64(seam, "Seam Width", 0.0, 0.1, 0.004) explore(0.002, 0.06),
+            usize(ribs, "Ribs", 1, 48),
+            bool(rivets, "Rivets"),
+            f64(second, "Second Color Share", 0.0, 1.0, 0.1),
+            f64(lamps, "Lamp Share", 0.0, 1.0, 0.1),
+            f64(hazard, "Hazard Band", 0.0, 1.0, 0.06) explore(0.0, 0.3),
+            usize(stripes, "Hazard Stripes", 1, 32),
+            color3(color_panel, "Panel Color", 0.07),
+            color3(color_second, "Second Color", 0.07),
+            color3(color_seam, "Seam Color", 0.04),
+            color3(color_lamp, "Lamp Color", 0.1),
+            color3(color_stripe, "Stripe Color", 0.07),
+            color3(color_stripe_dark, "Dark Stripe Color", 0.03),
+            f32(roughness, "Roughness", 0.0, 1.0, 0.08),
+            f32(metallic, "Metallic", 0.0, 1.0, 0.1),
+            nested(weathering, $crate::weathering::WeatheringConfig, weathering_config_editor, "panel_weather"),
+            f32(normal_strength, "Normal Strength", 0.0, 8.0, 0.5) explore(0.5, 6.0),
+        },
+        $crate::facade::FacadeConfig, "House Front Config", facade_config_editor {
+            seed(seed, "Seed"),
+            usize(bays, "Windows Across", 1, 32),
+            usize(storeys, "Storeys", 1, 32),
+            f64(window_width, "Window Width", 0.1, 1.0, 0.08),
+            f64(window_height, "Window Height", 0.1, 0.8, 0.06),
+            usize(panes, "Panes", 1, 12),
+            f64(lit, "Rooms Lit", 0.0, 1.0, 0.1),
+            f64(by_storey, "Lit by Storey", 0.0, 1.0, 0.1),
+            f64(blinds, "Blinds", 0.0, 1.0, 0.1),
+            color3(color_wall, "Wall Color", 0.07),
+            color3(color_frame, "Frame Color", 0.05),
+            color3(color_trim, "Trim Color", 0.07),
+            color3(color_glass, "Glass Color", 0.04),
+            color3(color_light, "Light Color", 0.1),
+            nested(weathering, $crate::weathering::WeatheringConfig, weathering_config_editor, "facade_weather"),
+            f32(normal_strength, "Normal Strength", 0.0, 8.0, 0.5) explore(0.5, 6.0),
+        },
+        }
+    };
+}
+
 // `for_each_texture_field!` is exported for the same reason as
 // `for_each_generator!`: the `bevy_symbios_texture` wrapper generates its
 // config editors from it, and an application generating a serialisation
@@ -1118,6 +1220,7 @@ mod tests {
             };
         }
         crate::for_each_texture_field!(collect);
+        crate::for_each_unlisted_texture_field!(collect);
 
         assert!(
             drawn.len() > 600,

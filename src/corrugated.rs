@@ -199,11 +199,21 @@ impl CorrugatedGenerator {
         // manufacturing texture.  Uses `ridges * 0.5` as the toroidal radius
         // so the detail density scales with the number of corrugation ridges.
         let mut micro_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.micro_noise, width, height, &mut micro_grid);
+        sample_grid_into(
+            &self.micro_noise.held_by(width, height),
+            width,
+            height,
+            &mut micro_grid,
+        );
 
         // Rust noise — separate seed, lower frequency for blotchy weathering.
         let mut rust_grid = ws.as_deref_mut().map_or_else(Vec::new, |w| w.take_grid());
-        sample_grid_into(&self.rust_noise, width, height, &mut rust_grid);
+        sample_grid_into(
+            &self.rust_noise.held_by(width, height),
+            width,
+            height,
+            &mut rust_grid,
+        );
 
         let cell = CorrugatedCell {
             config: c,

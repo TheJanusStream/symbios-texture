@@ -271,6 +271,7 @@ macro_rules! impl_genotype {
 // ---------------------------------------------------------------------------
 
 crate::for_each_texture_field!(impl_genotype);
+crate::for_each_unlisted_texture_field!(impl_genotype);
 // The `impl Genotype for TextureConfig` dispatch lives in the
 // `bevy_symbios_texture` wrapper crate alongside the `TextureConfig` enum
 // definition (the enum's inherent `spawn`/`render_properties` methods are

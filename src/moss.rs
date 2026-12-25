@@ -13,7 +13,7 @@ use noise::{Fbm, MultiFractal, Perlin};
 
 use crate::{
     generator::{TextureError, TextureGenerator, TextureMap, Workspace, validate_dimensions},
-    noise::{ToroidalNoise, normalize},
+    noise::{Held, ToroidalNoise, normalize},
     surface::{SurfaceCell, SurfaceSample, generate_surface, lerp},
 };
 
@@ -114,9 +114,9 @@ impl MossGenerator {
         validate_dimensions(width, height)?;
         let cell = MossCell {
             config: &self.config,
-            cushion: &self.cushion,
-            filament: &self.filament,
-            dry: &self.dry,
+            cushion: self.cushion.held_by(width, height),
+            filament: self.filament.held_by(width, height),
+            dry: self.dry.held_by(width, height),
         };
         generate_surface(width, height, self.config.normal_strength, ws, &cell)
     }
@@ -139,9 +139,9 @@ fn expand(v: f64, k: f64) -> f64 {
 /// Per-pixel sampler over the cushion / filament / dry layers.
 struct MossCell<'a> {
     config: &'a MossConfig,
-    cushion: &'a ToroidalNoise<Fbm<Perlin>>,
-    filament: &'a ToroidalNoise<Fbm<Perlin>>,
-    dry: &'a ToroidalNoise<Fbm<Perlin>>,
+    cushion: ToroidalNoise<Held>,
+    filament: ToroidalNoise<Held>,
+    dry: ToroidalNoise<Held>,
 }
 
 impl SurfaceCell for MossCell<'_> {
